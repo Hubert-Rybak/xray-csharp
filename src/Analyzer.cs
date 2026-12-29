@@ -1,0 +1,230 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+
+sealed partial class Analyzer(CSharpCompilation compilation)
+{
+    readonly Dictionary<string, Definition> definitions = new(StringComparer.Ordinal);
+    readonly Dictionary<ISymbol, Definition> methods = new(SymbolEqualityComparer.Default);
+    readonly HashSet<string> properties = new();
+    readonly Dictionary<string, List<Definition>> byName = new();
+    readonly Dictionary<ISymbol, Definition?> implementations = new(SymbolEqualityComparer.Default);
+    public readonly HashSet<string> Warnings = new();
+
+    static int Line(SyntaxNode node) => node.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
+    static string ShortName(ExpressionSyntax e) => e switch
+    {
+        MemberAccessExpressionSyntax m => m.Name.Identifier.ValueText,
+        SimpleNameSyntax n => n.Identifier.ValueText,
+        MemberBindingExpressionSyntax b => b.Name.Identifier.ValueText,
+        _ => ""
+    };
+    static string Words(string name) =>
+        Regex.Replace(name.Replace('_', ' '), "(?<=[a-z0-9])(?=[A-Z])", " ");
+    static string? Literal(ExpressionSyntax? e) =>
+        e is LiteralExpressionSyntax l && l.IsKind(SyntaxKind.StringLiteralExpression) ? l.Token.ValueText : null;
+    static string Route(params string?[] parts) =>
+        "/" + string.Join("/", parts.Select(s => s?.Trim('/')).Where(s => !string.IsNullOrEmpty(s)));
+    static string Attr(AttributeSyntax a) => a.Name.ToString().Split('.').Last().Replace("Attribute", "");
+    static string? Template(AttributeSyntax? a) => Literal(a?.ArgumentList?.Arguments.FirstOrDefault()?.Expression);
+    static Parameter[] Parameters(IEnumerable<ParameterSyntax> list) =>
+        list.Select(p => new Parameter(p.Identifier.ValueText, p.Type?.ToString() ?? "var")).ToArray();
+
+    void Register(Definition def)
+    {
+        if (definitions.ContainsKey(def.Id))
+        {
+            var key = $"{def.Id}@{def.Source.SyntaxTree.FilePath}";
+            var suffix = 1;
+            while (definitions.ContainsKey(key)) key = $"{def.Id}@{def.Source.SyntaxTree.FilePath}#{++suffix}";
+            Warnings.Add($"Duplicate identity {def.Id}. Using {key}.");
+            def = def with { Id = key };
+        }
+        definitions.Add(def.Id, def);
+        if (def.Symbol is not { } symbol) return;
+        methods[symbol.OriginalDefinition] = def;
+        if (!byName.TryGetValue(symbol.Name, out var overloads)) byName[symbol.Name] = overloads = [];
+        overloads.Add(def);
+    }
+
+    public void Discover(SyntaxTree tree)
+    {
+        var model = compilation.GetSemanticModel(tree);
+        var root = tree.GetCompilationUnitRoot();
+        foreach (var syntax in root.DescendantNodes())
+        {
+            switch (syntax)
+            {
+                case BaseMethodDeclarationSyntax m when m is MethodDeclarationSyntax or ConstructorDeclarationSyntax:
+                    if (m.Body == null && m.ExpressionBody == null) break;
+                    AddMethod(model, m, m.Body ?? m.ExpressionBody?.Expression as SyntaxNode,
+                        m.ParameterList, model.GetDeclaredSymbol(m));
+                    break;
+                case PropertyDeclarationSyntax property when model.GetDeclaredSymbol(property) is IPropertySymbol prop:
+                    if (property.ExpressionBody != null && prop.GetMethod != null)
+                        AddAccessor(model, property, property.ExpressionBody.Expression, prop.GetMethod, prop.Name);
+                    if (property.AccessorList == null) break;
+                    foreach (var accessor in property.AccessorList.Accessors)
+                    {
+                        if (accessor.Body == null && accessor.ExpressionBody == null) continue;
+                        if (model.GetDeclaredSymbol(accessor) is IMethodSymbol symbol)
+                            AddAccessor(model, accessor, accessor.Body ?? accessor.ExpressionBody!.Expression as SyntaxNode,
+                                symbol, prop.Name);
+                    }
+                    break;
+                case LocalFunctionStatementSyntax local:
+                    AddMethod(model, local, local.Body ?? local.ExpressionBody?.Expression as SyntaxNode,
+                        local.ParameterList, model.GetDeclaredSymbol(local));
+                    break;
+                case InvocationExpressionSyntax call when ShortName(call.Expression) is
+                    "MapGet" or "MapPost" or "MapPut" or "MapDelete" or "MapPatch" or "MapHead":
+                    AddEndpoint(model, call);
+                    break;
+            }
+        }
+        if (root.Members.OfType<GlobalStatementSyntax>().Any())
+            Register(new($"startup:{tree.FilePath}", "MAIN", "Application startup", "Program", root, root,
+                [], model, null));
+    }
+
+    void AddAccessor(SemanticModel model, SyntaxNode source, SyntaxNode body, IMethodSymbol method, string property)
+    {
+        properties.Add(property);
+        var label = (method.MethodKind == MethodKind.PropertyGet ? "get " : "set ") + property;
+        Register(new(method.GetDocumentationCommentId() ?? method.ToDisplayString(), "", label, method.ContainingType.Name,
+            source, body, method.Parameters.Select(p => new Parameter(p.Name, p.Type.Name)).ToArray(), model, method));
+    }
+
+    void AddMethod(SemanticModel model, SyntaxNode source, SyntaxNode? body, ParameterListSyntax list, IMethodSymbol? symbol)
+    {
+        if (symbol == null || body == null) return;
+        var owner = symbol.ContainingType.Name;
+        var label = symbol.MethodKind == MethodKind.Constructor ? owner : symbol.Name;
+        var entry = "";
+        if (source is MethodDeclarationSyntax method)
+        {
+            var attrs = method.AttributeLists.SelectMany(l => l.Attributes).ToList();
+            var http = attrs.FirstOrDefault(a => Attr(a) is "HttpGet" or "HttpPut" or "HttpPost"
+                or "HttpDelete" or "HttpPatch" or "HttpHead" or "HttpOptions");
+            if (http != null)
+            {
+                entry = Attr(http)[4..].ToUpperInvariant();
+                var prefix = (method.Parent as TypeDeclarationSyntax)?.AttributeLists
+                    .SelectMany(l => l.Attributes).FirstOrDefault(a => Attr(a) == "Route");
+                var path = Template(http) ?? Template(attrs.FirstOrDefault(a => Attr(a) == "Route"));
+                label = (path?.StartsWith('/') == true || path?.StartsWith("~/") == true
+                    ? Route(path.TrimStart('~')) : Route(Template(prefix), path))
+                    .Replace("[controller]", Regex.Replace(owner, "Controller$", ""), StringComparison.OrdinalIgnoreCase)
+                    .Replace("[action]", symbol.Name, StringComparison.OrdinalIgnoreCase);
+                if (attrs.Count(a => Attr(a).StartsWith("Http")) > 1)
+                    Warnings.Add($"{owner}.{symbol.Name}: showing only the first HTTP verb.");
+            }
+            else if (symbol.Name == "Main" && symbol.IsStatic) entry = "MAIN";
+            else if (attrs.Any(a => Attr(a) is "RelayCommand" or "Command") ||
+                     (symbol.Name == "Execute" && symbol.ContainingType.AllInterfaces.Any(i => i.Name == "ICommand")))
+                entry = "CMD";
+            else if (symbol.Parameters.LastOrDefault()?.Type.Name.EndsWith("EventArgs") == true ||
+                     Regex.IsMatch(label, @"_(Click|Tapped|Loaded|Changed|KeyDown|Submit)$"))
+                entry = "UI";
+        }
+        if (entry is "UI" or "CMD") label = Words(label);
+        var id = symbol.MethodKind == MethodKind.LocalFunction
+            ? $"{symbol.ContainingSymbol.ToDisplayString()}::{symbol.ToDisplayString()}@{source.SyntaxTree.FilePath}"
+            : symbol.GetDocumentationCommentId() ?? symbol.ToDisplayString();
+        Register(new(id, entry, label, owner, source, body, Parameters(list.Parameters), model, symbol));
+    }
+
+    void AddEndpoint(SemanticModel model, InvocationExpressionSyntax call)
+    {
+        var args = call.ArgumentList.Arguments;
+        if (args.Count < 2) return;
+        var verb = ShortName(call.Expression)[3..].ToUpperInvariant();
+        var pattern = args[0].Expression;
+        var path = Literal(pattern) ?? model.GetConstantValue(pattern).Value as string;
+        if (path == null)
+        {
+            Warnings.Add($"{call.SyntaxTree.FilePath}:{Line(call)} dynamic route.");
+            path = pattern.ToString();
+        }
+        if (call.Expression is MemberAccessExpressionSyntax member)
+        {
+            ExpressionSyntax? receiver = member.Expression;
+            for (int i = 0; i < 16; i++)
+            {
+                if (receiver is IdentifierNameSyntax ident && model.GetSymbolInfo(ident).Symbol is ILocalSymbol local)
+                    receiver = (local.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() as VariableDeclaratorSyntax)?.Initializer?.Value;
+                if (receiver is not InvocationExpressionSyntax group || ShortName(group.Expression) != "MapGroup") break;
+                path = Route(Literal(group.ArgumentList.Arguments.FirstOrDefault()?.Expression) ?? "{group}", path);
+                receiver = (group.Expression as MemberAccessExpressionSyntax)?.Expression;
+            }
+        }
+        var handler = args[^1].Expression;
+        var parameters = handler switch
+        {
+            ParenthesizedLambdaExpressionSyntax p => Parameters(p.ParameterList.Parameters),
+            SimpleLambdaExpressionSyntax s => Parameters([s.Parameter]),
+            _ => Array.Empty<Parameter>()
+        };
+        Register(new($"endpoint:{verb}:{path}", verb, path, "Minimal API", call,
+            handler, parameters, model, null));
+    }
+
+    public List<Node> Analyze()
+    {
+        var items = definitions.Values.ToArray();
+        var result = new Node[items.Length];
+        Parallel.For(0, items.Length, i =>
+        {
+            var def = items[i];
+            var parameters = def.Parameters;
+            Step[] steps;
+            if (def.Owner == "Minimal API" && def.Body is ExpressionSyntax handler && handler is not LambdaExpressionSyntax)
+            {
+                var (target, binding) = Resolve(def.Model, handler);
+                if (target != null) parameters = target.Parameters;
+                else lock (Warnings) Warnings.Add($"Unresolved handler for {def.Label}");
+                steps = [new("call", handler.ToString(), Line(handler), target?.Id, Binding: binding)];
+            }
+            else
+            {
+                var body = def.Body is LambdaExpressionSyntax lambda ? lambda.Body : def.Body!;
+                if (body is ExpressionSyntax expr && def.Symbol?.ReturnsVoid == true)
+                {
+                    steps = Effect(def.Model, expr).ToArray();
+                }
+                else steps = Describe(def.Model, body).ToArray();
+            }
+            var targets = Flatten(steps).Select(s => s.Target).OfType<string>().Distinct().ToArray();
+            var source = def.Source;
+            var code = source.ToString();
+            if (source is CompilationUnitSyntax unit)
+                code = unit.SyntaxTree.GetText().ToString(Microsoft.CodeAnalysis.Text.TextSpan.FromBounds(
+                    unit.Members.OfType<GlobalStatementSyntax>().First().SpanStart,
+                    unit.Members.OfType<GlobalStatementSyntax>().Last().Span.End));
+            var tokens = source is CompilationUnitSyntax top
+                ? top.Members.OfType<GlobalStatementSyntax>().SelectMany(g => g.DescendantTokens())
+                : source.DescendantTokens();
+            // Token boundaries matter ("a + +b" vs "a++ + b"). Trivia and line shifts do not.
+            var normalized = string.Join('\0', tokens.Select(t => t.Text));
+            var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+                def.Label + "\0" + normalized + "\0" + string.Join('\0', Flatten(steps).Select(s => s.Target)))));
+            var first = source is CompilationUnitSyntax cu ? (SyntaxNode)cu.Members.OfType<GlobalStatementSyntax>().First() : source;
+            result[i] = new(def.Id, fingerprint, def.Entry, def.Label, def.Owner, source.SyntaxTree.FilePath,
+                Line(first), code, parameters, steps, targets);
+        });
+        return result.ToList();
+    }
+
+    static IEnumerable<Step> Flatten(IEnumerable<Step> steps)
+    {
+        foreach (var step in steps)
+        {
+            yield return step;
+            if (step.Yes != null) foreach (var child in Flatten(step.Yes)) yield return child;
+            if (step.No != null) foreach (var child in Flatten(step.No)) yield return child;
+        }
+    }
+}
