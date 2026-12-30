@@ -155,11 +155,73 @@ public class Extensions(IEnumerable<IPlugin> plugins) {
 }
 """,
     )
+    # Test-only references must not merge the A and B roots. Repeated setup
+    # sites should reference shared registration records instead of copying them.
+    project(
+        'Checks',
+        """
+using Microsoft.Extensions.DependencyInjection;
+public class Stub : IRule {
+    public int Apply(int value) => -1;
+    public int Limit => 0;
+}
+public class Checks(IRule rule) {
+    [Fact] public void Test() { Call(); }
+    [Fact] public void FirstHost() { app.MapGet("/health", () => 1); }
+    [Fact] public void SecondHost() { app.MapGet("/health", () => 0); }
+    public int Call() => rule.Apply(2);
+    public void Setup(IServiceCollection services) {
+        services.AddSingleton<IRule,Stub>();
+        services.AddSingleton<IRule,Stub>();
+        services.AddSingleton<IRule,Stub>();
+        services.AddSingleton<IRule,Stub>();
+        services.AddSingleton<IRule,Stub>();
+    }
+}
+""",
+        ['A', 'B'],
+    )
+    project(
+        'Perf',
+        """
+public class Trial : IRule {
+    public int Apply(int value) => value;
+    public int Limit => 0;
+}
+""",
+        ['A', 'B'],
+    )
+    perf = source / 'Perf/Perf.csproj'
+    perf.write_text(
+        perf.read_text().replace(
+            '<ItemGroup>', '<ItemGroup><PackageReference Include="BenchmarkDotNet" />'
+        )
+    )
+    # A standalone test host composes the two services without using a test SDK.
+    host = source / 'Tests' / 'Environment'
+    host.mkdir(parents=True)
+    (host / 'Host.csproj').write_text(
+        '<Project><ItemGroup><ProjectReference Include="../../A/A.csproj"/>'
+        '<ProjectReference Include="../../B/B.csproj"/></ItemGroup></Project>'
+    )
+    (host / 'Program.cs').write_text('class TestHost { public static void Main() {} }')
+    product = source / 'Tests' / 'Tool'
+    product.mkdir()
+    (product / 'Tool.csproj').write_text(
+        '<Project><PropertyGroup><IsTestProject>false</IsTestProject></PropertyGroup></Project>'
+    )
+    (product / 'Program.cs').write_text('class Tool { public static void Main() {} }')
     output = tmp / 'graph.json'
     subprocess.run([provider, source, output], check=True)
     graph = json.loads(output.read_text())
     nodes = {(n['owner'], n['label']): n for n in graph['nodes']}
+    assert nodes['TestHost', 'Main']['entryGroup'] == 'Tests'
+    assert nodes['Tool', 'Main']['entryGroup'] == 'Startup'
     by_id = {n['id']: n for n in graph['nodes']}
+    hosts = [n for n in by_id.values() if n['entry'] == 'GET']
+    assert len(hosts) == 2 and all(n['entryGroup'] == 'Tests' for n in hosts)
+    assert all(n['id'].startswith('endpoint:GET:/health@M:Checks.') for n in hosts)
+    assert not any('Duplicate identity' in warning for warning in graph['warnings'])
 
     def targets(owner, name, *expected):
         n = nodes[owner, name]
@@ -199,6 +261,16 @@ public class Extensions(IEnumerable<IPlugin> plugins) {
     targets('Base', 'Execute', 'Parent', 'A2')
     targets('HostB', 'Run', 'B1')
     targets('Shared', 'Call', 'Parent', 'B1')
+    targets('Checks', 'Call', 'Parent', 'B1', 'Stub')
+    stub = next(
+        c
+        for c in nodes['Checks', 'Call']['steps'][0]['choices']
+        if by_id[c['target']]['owner'] == 'Stub'
+    )
+    assert 'registrations' not in stub and len(stub['registrationRefs']) == 5
+    assert all(
+        graph['registrations'][i]['implementation'] == 'Stub' for i in stub['registrationRefs']
+    )
     assert (
         nodes['Injected', 'Virtual']['steps'][0]['choices'][0]['registrations'][0]['implementation']
         == 'A1'

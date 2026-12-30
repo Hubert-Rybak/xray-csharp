@@ -10,6 +10,10 @@ Use Bash, the .NET 10 SDK and Python 3.10+.
 dotnet build src -c Release
 python3 tests/test_plugin.py
 python3 tests/test_dispatch.py
+python3 tests/test_factories.py
+python3 tests/test_callbacks.py
+python3 tests/test_services.py
+python3 tests/test_sql.py
 python3 tests/test_runtime.py
 python3 tests/test_endpoints.py
 python3 tests/test_vstest.py
@@ -31,6 +35,6 @@ python3 -m pip install jsonschema
 python3 ../xray-core/scripts/check_snapshot.py demo.json
 ```
 
-For dispatch changes, see [Projects.cs](src/Projects.cs), [Dispatch.cs](src/Dispatch.cs) and [Injection.cs](src/Injection.cs). For probes, test both a normal console exit and a test host. Include a case where an implementation is never called. Keep the [runtime guide](docs/runtime.md) in sync with any new data collected.
+For dispatch changes, see [Dispatch.cs](src/Dispatch.cs), [Factories.cs](src/Factories.cs), and [Construction.cs](src/Construction.cs). Tests for [service contracts](tests/test_services.py), [callbacks](tests/test_callbacks.py), and [SQL](tests/test_sql.py) build isolated examples. Cover an unrelated caller or unmatched name to catch false positives. For probes, test both a normal console exit and a test host. Keep the [runtime guide](docs/runtime.md) in sync with any new data collected.
 
 Preserve deterministic output and a source-only default. Only execute trusted fixtures in runtime tests. Never include a private application snapshot in an issue or pull request.

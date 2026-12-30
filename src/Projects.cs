@@ -12,18 +12,41 @@ sealed class Projects
     readonly Dictionary<string, string> owners = new(StringComparer.Ordinal);
     readonly Dictionary<string, CSharpCompilation> compilations = new(StringComparer.Ordinal);
     readonly Dictionary<string, HashSet<string>> dependents = new(StringComparer.Ordinal);
+    readonly HashSet<string> verificationProjects = new(StringComparer.Ordinal);
+    readonly HashSet<string> explicitProduction = new(StringComparer.Ordinal);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<(string Caller, string Candidate), bool> visibility = new();
 
     // Projects are potential collaborators if at least one project can see
     // both (including a host referencing an application and its adapters).
     public bool Together(string? left, string? right) => left == right ||
         (left != null && right != null && dependents[left].Overlaps(dependents[right]));
 
+    // Test and benchmark hosts can see the application. Their mocks and
+    // references to otherwise separate hosts must not rewire the application.
+    public bool CanSupply(string? caller, string? candidate)
+    {
+        if (caller == candidate) return true;
+        if (caller == null || candidate == null) return false;
+        return visibility.GetOrAdd((caller, candidate), pair =>
+            verificationProjects.Contains(pair.Caller) ? Together(pair.Caller, pair.Candidate) :
+            !verificationProjects.Contains(pair.Candidate) && dependents[pair.Caller].Any(id =>
+                !verificationProjects.Contains(id) && dependents[pair.Candidate].Contains(id)));
+    }
+
+    // Called during discovery, before any dispatch queries.
+    public void MarkTest(SyntaxTree source)
+    {
+        if (Owner(source) is { } id && !explicitProduction.Contains(id)) verificationProjects.Add(id);
+    }
+
     public readonly List<ProjectInfo> Items = [];
     public readonly HashSet<string> Warnings = [];
-    public string? Owner(SyntaxTree tree) => owners[tree.FilePath] is "" ? null : owners[tree.FilePath];
+    public bool IsVerification(SyntaxTree tree) => Owner(tree) is { } id && verificationProjects.Contains(id);
+    public string? Owner(string file) => owners[file] is "" ? null : owners[file];
+    public string? Owner(SyntaxTree tree) => Owner(tree.FilePath);
     public SemanticModel Model(SyntaxTree tree) => compilations[owners[tree.FilePath]].GetSemanticModel(tree);
 
-    public Projects(string root, SyntaxTree[] trees, string[] projectFiles)
+    public Projects(string root, SyntaxTree[] trees, string[] projectFiles, string[] scripts)
     {
         string Relative(string path) => Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar, '/');
         var available = projectFiles.ToDictionary(Relative);
@@ -43,6 +66,21 @@ sealed class Projects
                     MaxCharactersInDocument = 4_000_000
                 });
                 var xml = XDocument.Load(reader);
+                bool Uses(string package) => xml.Descendants().Any(e => e.Name.LocalName == "PackageReference" &&
+                    string.Equals(e.Attribute("Include")?.Value, package, StringComparison.OrdinalIgnoreCase));
+                var testSetting = xml.Descendants().FirstOrDefault(e => e.Name.LocalName == "IsTestProject")?.Value.Trim();
+                if (bool.TryParse(testSetting, out var isTest))
+                {
+                    if (isTest) verificationProjects.Add(id);
+                    else explicitProduction.Add(id);
+                }
+                // Standalone test hosts and fixture libraries often have no
+                // test SDK or test methods. Check whole relative directory
+                // segments so a checkout in /tmp/tests still scans normally.
+                else if (Uses("Microsoft.NET.Test.Sdk") || Uses("BenchmarkDotNet") ||
+                    id.Split('/').Any(s => s.Equals("tests", StringComparison.OrdinalIgnoreCase) ||
+                        s.Equals("test", StringComparison.OrdinalIgnoreCase)))
+                    verificationProjects.Add(id);
                 if (xml.Root?.Attribute("Sdk")?.Value.Contains("Sdk.Web", StringComparison.OrdinalIgnoreCase) == true)
                     web.Add(id);
                 foreach (var item in xml.Descendants().Where(x => x.Name.LocalName == "ProjectReference"))
@@ -60,9 +98,9 @@ sealed class Projects
             }
             graph[id] = links.Order(StringComparer.Ordinal).ToArray();
         }
-        foreach (var tree in trees)
+        foreach (var file in trees.Select(t => t.FilePath).Concat(scripts.Select(Relative)))
         {
-            var folder = Path.GetDirectoryName(Path.Combine(root, tree.FilePath));
+            var folder = Path.GetDirectoryName(Path.Combine(root, file));
             var id = "";
             while (folder != null)
             {
@@ -75,8 +113,9 @@ sealed class Projects
                 if (folder == root) break;
                 folder = Path.GetDirectoryName(folder);
             }
-            owners[tree.FilePath] = id;
+            owners[file] = id;
         }
+        var counts = owners.Values.CountBy(id => id).ToDictionary();
         var groups = trees.GroupBy(t => owners[t.FilePath]).ToDictionary(g => g.Key, g => g.ToArray());
         if (groups.ContainsKey("")) graph[""] = [];
         foreach (var id in graph.Keys) dependents[id] = [id];
@@ -131,7 +170,7 @@ sealed class Projects
         {
             Compile(id);
             if (id != "") Items.Add(new(id, Path.GetFileNameWithoutExtension(id),
-                groups.GetValueOrDefault(id)?.Length ?? 0, graph[id]));
+                counts.GetValueOrDefault(id), graph[id]));
         }
     }
 

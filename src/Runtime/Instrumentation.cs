@@ -25,7 +25,13 @@ sealed partial class Analyzer
         var skipped = new SortedDictionary<int, string>();
         var count = 0;
         var files = 0;
-        var items = nodes.Select((node, slot) => (node, slot, def: definitions[node.Id]));
+        var items = nodes.Select((node, slot) => (node, slot))
+            .Where(item =>
+            {
+                if (definitions.ContainsKey(item.node.Id)) return true;
+                skipped[item.slot] = "This source dependency has no C# probe.";
+                return false;
+            }).Select(item => (item.node, item.slot, def: definitions[item.node.Id]));
         foreach (var group in items.GroupBy(item => item.def.Source.SyntaxTree))
         {
             var rewriter = new Probes();
@@ -36,7 +42,7 @@ sealed partial class Analyzer
                     skipped[slot] = "No source body was available.";
                     continue;
                 }
-                var body = def.Body is LambdaExpressionSyntax lambda ? lambda.Body : def.Body;
+                var body = Scope(def)!;
                 // Iterators may suspend between calls. Holding an async-local
                 // frame across yield would associate the consumer with the iterator.
                 if (body.DescendantNodesAndSelf(Traverse).Any(n => n is YieldStatementSyntax))
@@ -80,7 +86,17 @@ sealed partial class Analyzer
             var generated = Path.Combine(overlay, $"{files++}.cs");
             var result = rewriter.Visit(group.Key.GetRoot())!;
             count += rewriter.Count;
-            File.WriteAllText(generated, $"#line 1 {SymbolDisplay.FormatLiteral(file, true)}\n" + result.ToFullString());
+            var source = $"#line 1 {SymbolDisplay.FormatLiteral(file, true)}\n" + result.ToFullString();
+            // Reparse the serialized text. A valid syntax tree can still print
+            // invalid C# when a rewrite moves trivia over a directive boundary.
+            if (!group.Key.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
+            {
+                var overlayTree = CSharpSyntaxTree.ParseText(source, (CSharpParseOptions)group.Key.Options);
+                var error = overlayTree.GetDiagnostics().FirstOrDefault(d => d.Severity == DiagnosticSeverity.Error);
+                if (error != null)
+                    throw new InvalidDataException($"Probe overlay for {group.Key.FilePath} failed syntax validation ({error.Id}).");
+            }
+            File.WriteAllText(generated, source);
             inputs.Add(new XElement("_XraySource", new XAttribute("Include", Escape(file)),
                 new XElement("Expected", Convert.ToHexString(group.Key.GetText().GetChecksum().AsSpan())),
                 new XElement("Overlay", Escape(generated))));
@@ -109,7 +125,7 @@ sealed partial class Analyzer
                         new XAttribute("Condition", "'@(_XraySource)' != ''")))));
         File.WriteAllBytes(Path.Combine(plan, "skipped.json"), JsonSerializer.SerializeToUtf8Bytes(skipped));
         targets.Save(Path.Combine(plan, "Xray.targets"));
-        Console.Error.WriteLine($"Prepared {count}/{nodes.Count} probes in {files} source overlays. No application code was run.");
+        Console.Error.WriteLine($"Prepared {count}/{definitions.Count} C# probes in {files} source overlays. No application code was run.");
     }
 
     static XElement Remove(string name, string items) => new(name,
@@ -203,9 +219,12 @@ sealed class Probes : CSharpSyntaxRewriter
                 .WithExpressionBody(null).WithSemicolonToken(default),
             LocalFunctionStatementSyntax { ExpressionBody: { } e } l => l.WithBody(Body(e, l.SemicolonToken))
                 .WithExpressionBody(null).WithSemicolonToken(default),
+            // The semicolon ended the property, so its trailing comments and newline
+            // belong after the accessor list, outside the generated getter.
             PropertyDeclarationSyntax { ExpressionBody: { } e } p => p.WithAccessorList(SyntaxFactory.AccessorList()
                 .AddAccessors(SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
-                    .WithBody(Body(e, p.SemicolonToken)))).WithExpressionBody(null).WithSemicolonToken(default),
+                    .WithBody(Block(e.Expression)))
+                .WithTrailingTrivia(p.SemicolonToken.TrailingTrivia)).WithExpressionBody(null).WithSemicolonToken(default),
             _ => result
         };
     }

@@ -2,10 +2,16 @@
 
 ## Unreleased
 
-The provider now follows calls across .NET projects and uses dependency injection registrations to identify possible implementations. Optional test instrumentation adds evidence for calls that source analysis alone can miss.
+Review a service operation from its public name to a stored procedure. Xray now follows invoked callbacks through shared wrappers, shows which factory branches construct each implementation, and includes SQL changes in the same report.
 
 ### Highlights
 
+- **Service operations.** CoreWCF and WCF contracts retain operation aliases, addresses, actions, and inherited bindings. Multiple endpoints can share one implementation and one probe.
+- **Grouped routes.** Minimal API paths include nested groups, fluent version metadata, and resolvable local or interpolated prefixes. Changing a prefix moves the affected routes in the diff.
+- **Callbacks and factories.** Follow invoked lambdas, anonymous methods, and method groups. Inspect constructor arguments passed through a locator, or explore a factory choice with a JSON input.
+- **SQL dependencies.** The scanner includes `.sql` files, resolves common command patterns, and keeps alternative definitions from migrations visible. It never connects to a database.
+- **Test isolation.** Test hosts and benchmarks no longer supply registrations or implementations to application projects. Use `IsTestProject` to override automatic classification in custom layouts.
+- **Probe generation.** Expression-bodied properties preserve trailing directives. The provider reparses overlays of syntactically valid files before producing build targets.
 - **Project-aware analysis.** Roslyn builds a separate compilation for each discovered project and follows literal `ProjectReference` paths. Loose C# files still work without a project.
 - **Service resolution.** Interface and virtual calls can lead to multiple candidates. The provider uses constructor injection, service keys, collections, and common registration patterns to narrow the list.
 - **Registration diffs.** Xray compares service keys, lifetimes, and target bindings at the call site.
@@ -20,7 +26,7 @@ The [Checkout example](examples/Checkout/Infrastructure/Adapters.cs) changes the
 ### Updating an existing scan
 
 1. Rebuild the provider with the .NET 10 SDK. To install it into a sibling Core checkout, run `./build.sh ../xray-core/build/providers`.
-2. Scan the shared root of the application and its referenced projects. References outside that root can leave calls unresolved.
+2. Scan the shared root of the application, its referenced projects, and relevant SQL scripts. Review who can download the report before including database sources.
 3. Regenerate both snapshots with the same provider revision before reviewing a diff. Project boundaries and service bindings can change symbol identities or fingerprints, even on unchanged source.
 
 ### Compatibility and safe use

@@ -6,7 +6,11 @@ record Registration(string Service, string? Implementation, string Lifetime, str
     string File, int Line, string? Project, string? Via, bool Conditional, bool OpenGeneric,
     string? Guard = null, int? Order = null);
 
-record Choice(string Target, string Binding, Registration[]? Registrations = null);
+record Choice(string Target, string Binding, Registration[]? Registrations = null, Origin[]? Origins = null,
+    Dictionary<string, object?>? Args = null, int[]? RegistrationRefs = null);
+
+record Origin(string Implementation, string Via, string File, int Line,
+    string? Guard, string[]? Components, object? When = null, string? Site = null, string? Parent = null);
 
 sealed partial class Analyzer
 {
@@ -14,17 +18,26 @@ sealed partial class Analyzer
 
     // Registration syntax is evidence of a possible binding. Its presence does
     // not prove that the composition root executed it in a particular environment.
-    sealed record Record(INamedTypeSymbol Service, INamedTypeSymbol? Implementation, Registration Declaration, int End);
+    sealed record Record(INamedTypeSymbol Service, INamedTypeSymbol? Implementation, Registration Declaration, int End,
+        int Index = -1);
     readonly List<Record> records = [];
     readonly Dictionary<string, List<Record>> registrations = [];
     public IEnumerable<Registration> Registrations => records.Select(r => r.Declaration);
 
-    static string TypeId(INamedTypeSymbol type) =>
-        $"{type.ContainingAssembly?.Name}:{type.OriginalDefinition.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}";
+    // Generic definitions recur across hundreds of call sites. Avoid asking
+    // Roslyn to format the same qualified name for every candidate comparison.
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<INamedTypeSymbol, string> typeNames = new();
+    static string TypeId(INamedTypeSymbol type) => typeNames.GetValue(type.OriginalDefinition,
+        static key => $"{key.ContainingAssembly?.Name}:{key.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}");
 
     void DiscoverRegistration(SemanticModel model, InvocationExpressionSyntax call)
     {
         var name = ShortName(call.Expression);
+        if (name is "RegisterType" or "RegisterInstance" or "RegisterSingleton" or "RegisterFactory")
+        {
+            DiscoverContainerRegistration(model, call, name);
+            return;
+        }
         var prefix = name.StartsWith("TryAdd", StringComparison.Ordinal) ? "TryAdd" :
             name.StartsWith("Add", StringComparison.Ordinal) ? "Add" : "";
         var hosted = name == "AddHostedService";
@@ -106,6 +119,7 @@ sealed partial class Analyzer
         {
             var record = ordinal.TryGetValue(item, out var order)
                 ? item with { Declaration = item.Declaration with { Order = order } } : item;
+            record = record with { Index = records.Count };
             records.Add(record);
             if (!registrations.TryGetValue(TypeId(record.Service), out var list)) registrations[TypeId(record.Service)] = list = [];
             list.Add(record);
@@ -214,32 +228,45 @@ sealed partial class Analyzer
             service = actual;
         var key = injection?.Key;
         var catalog = (registrations.GetValueOrDefault(TypeId(service)) ?? []).Where(r =>
-            projects.Together(project, r.Declaration.Project) && Compatible(r.Service, service)).ToArray();
+            projects.CanSupply(project, r.Declaration.Project) && Compatible(r.Service, service)).ToArray();
         var declarations = catalog.Where(r => injection == null || r.Declaration.Key == key ||
             key != null && r.Declaration.Key != null && (key == Dynamic || r.Declaration.Key == Dynamic)).ToArray();
-        if (injection != null && declarations.Length == 0 && catalog.Length != 0)
+        var factory = FactorySources(model, receiver, project);
+        var supplied = factory.Sites.Length > 0 ? factory.Sites : ConstructionSources(model, receiver, project);
+        if (injection != null && declarations.Length == 0 && catalog.Length != 0 && supplied.Length == 0)
         {
             var reason = key == null ? "no unkeyed registration" : $"no registration for key {key}";
             lock (Warnings) Warnings.Add($"{call.SyntaxTree.FilePath}:{Line(call)} {service}: {reason}.");
             return new(null, reason, null, service.ToDisplayString());
         }
-        var options = Implementations(member).Where(c => projects.Together(project, c.Receiver.Project) &&
+        var options = Implementations(member).Where(c => projects.CanSupply(project, c.Receiver.Project) &&
             Compatible(c.Receiver.Contract, member.ContainingType) &&
             (TypeId(service) == TypeId(member.ContainingType) ||
                 Hierarchy(c.Receiver.Type).Concat(c.Receiver.Type.AllInterfaces).Any(t => Compatible(t, service))))
             .GroupBy(c => c.Method.Id).ToArray();
+        if (factory.Complete && factory.Sites.Length != 0 &&
+            factory.Sites.All(site => options.Any(g => g.Any(c => Compatible(c.Receiver.Type, site.Type)))))
+            options = options.Where(g => g.Any(c => factory.Sites.Any(s => Compatible(c.Receiver.Type, s.Type)))).ToArray();
         var choices = new List<Choice>();
         foreach (var group in options)
         {
             var evidence = declarations.Where(r => r.Implementation != null &&
                 group.Any(c => Compatible(c.Receiver.Type, r.Implementation) &&
-                    projects.Together(c.Receiver.Project, r.Declaration.Project))).Select(r => r.Declaration).ToArray();
-            if (evidence.Length > 0) choices.Add(new Choice(group.Key, injection == null ? "registered candidate" :
-                key == null ? "DI registration" : "keyed DI registration", evidence));
+                    projects.Together(c.Receiver.Project, r.Declaration.Project))).ToArray();
+            var origins = supplied.Where(site => group.Any(c => Compatible(c.Receiver.Type, site.Type)))
+                .Select(s => s.Origin).DistinctBy(o => (o.Site, o.Parent, o.File, o.Line, o.Implementation, o.Guard)).ToArray();
+            if (origins.Length > 0 || evidence.Length > 0)
+                choices.Add(new Choice(group.Key, origins.Length > 0
+                    ? factory.Sites.Length > 0 ? "factory return" : "constructor argument"
+                    : injection == null ? "registered candidate" : key == null ? "DI registration" : "keyed DI registration",
+                    evidence.Length is > 0 and <= 4 ? evidence.Select(r => r.Declaration).ToArray() : null,
+                    origins.Length > 0 ? origins : null,
+                    RegistrationRefs: evidence.Length > 4 ? evidence.Select(r => r.Index).ToArray() : null));
         }
         // A regular method argument, an opaque factory or a conditional
         // registration can still supply an unregistered implementation.
-        var uncertain = injection == null || declarations.Any(r => r.Implementation == null || r.Declaration.Conditional);
+        var uncertain = injection == null || declarations.Length == 0 ||
+            declarations.Any(r => r.Implementation == null || r.Declaration.Conditional);
         if (choices.Count == 0 || uncertain)
             foreach (var group in options)
                 if (choices.All(c => c.Target != group.Key)) choices.Add(new(group.Key, "possible implementation"));
@@ -252,7 +279,7 @@ sealed partial class Analyzer
         var contract = service.ToDisplayString();
         if (choices.Count > 1)
         {
-            if (declarations.Length == 0) lock (Warnings)
+            if (declarations.Length == 0 && !factory.Complete) lock (Warnings)
                 Warnings.Add($"Multiple implementations of {member}. Showing all source candidates.");
             return new(null, "possible implementations", choices.ToArray(), contract);
         }

@@ -5,7 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
-sealed partial class Analyzer(Projects projects)
+sealed partial class Analyzer(Projects projects, SqlIndex sql)
 {
     readonly Dictionary<string, Definition> definitions = new(StringComparer.Ordinal);
     readonly Dictionary<ISymbol, Definition> methods = new(SymbolEqualityComparer.Default);
@@ -27,7 +27,6 @@ sealed partial class Analyzer(Projects projects)
     static string Route(params string?[] parts) =>
         "/" + string.Join("/", parts.Select(s => s?.Trim('/')).Where(s => !string.IsNullOrEmpty(s)));
     static string Attr(AttributeSyntax a) => a.Name.ToString().Split('.').Last().Replace("Attribute", "");
-    static string? Template(AttributeSyntax? a) => Literal(a?.ArgumentList?.Arguments.FirstOrDefault()?.Expression);
     static Parameter[] Parameters(IEnumerable<ParameterSyntax> list) =>
         list.Select(p => new Parameter(p.Identifier.ValueText, p.Type?.ToString() ?? "var")).ToArray();
 
@@ -55,6 +54,7 @@ sealed partial class Analyzer(Projects projects)
             switch (syntax)
             {
                 case TypeDeclarationSyntax type when model.GetDeclaredSymbol(type) is INamedTypeSymbol definedType:
+                    DiscoverContract(model, type, definedType);
                     IndexType(definedType, projects.Owner(tree));
                     break;
                 case BaseMethodDeclarationSyntax m when m is MethodDeclarationSyntax or ConstructorDeclarationSyntax:
@@ -84,9 +84,13 @@ sealed partial class Analyzer(Projects projects)
                     AddEndpoint(model, call);
                     break;
                 case InvocationExpressionSyntax registration:
+                    if (ShortName(registration.Expression) == "AddServiceEndpoint")
+                        DiscoverEndpointRegistration(model, registration);
                     DiscoverRegistration(model, registration);
                     break;
                 case AssignmentExpressionSyntax assignment:
+                    if (assignment.IsKind(SyntaxKind.AddAssignmentExpression))
+                        DiscoverEvent(model, assignment);
                     RecordInjection(model, assignment);
                     break;
                 case VariableDeclaratorSyntax { Initializer: { } initializer } variable when variable.Parent?.Parent is FieldDeclarationSyntax:
@@ -135,6 +139,7 @@ sealed partial class Analyzer(Projects projects)
                 entry = Attr(http)[4..].ToUpperInvariant();
                 var prefix = (method.Parent as TypeDeclarationSyntax)?.AttributeLists
                     .SelectMany(l => l.Attributes).FirstOrDefault(a => Attr(a) == "Route");
+                string? Template(AttributeSyntax? a) => TextValue(model, a?.ArgumentList?.Arguments.FirstOrDefault()?.Expression);
                 var path = Template(http) ?? Template(attrs.FirstOrDefault(a => Attr(a) == "Route"));
                 label = (path?.StartsWith('/') == true || path?.StartsWith("~/") == true
                     ? Route(path.TrimStart('~')) : Route(Template(prefix), path))
@@ -150,11 +155,13 @@ sealed partial class Analyzer(Projects projects)
             else if (attrs.Any(a => Attr(a) is "RelayCommand" or "Command") ||
                      (symbol.Name == "Execute" && symbol.ContainingType.AllInterfaces.Any(i => i.Name == "ICommand")))
                 entry = "CMD";
-            else if (symbol.Parameters.LastOrDefault()?.Type.Name.EndsWith("EventArgs") == true ||
+            else if ((symbol.Parameters.LastOrDefault()?.Type.Name.EndsWith("EventArgs") == true &&
+                      IsDesktopEvent(symbol)) ||
                      Regex.IsMatch(label, @"_(Click|Tapped|Loaded|Changed|KeyDown|Submit)$"))
                 entry = "UI";
         }
         if (entry is "UI" or "CMD") label = Words(label);
+        if (entry == "TEST") projects.MarkTest(source.SyntaxTree);
         if (entry is "TEST" or "JOB") label = owner + "." + label;
         var id = symbol.MethodKind == MethodKind.LocalFunction
             ? $"{symbol.ContainingSymbol.ToDisplayString()}::{symbol.ToDisplayString()}@{source.SyntaxTree.FilePath}"
@@ -168,24 +175,14 @@ sealed partial class Analyzer(Projects projects)
         if (args.Count < 2) return;
         var verb = ShortName(call.Expression)[3..].ToUpperInvariant();
         var pattern = args[0].Expression;
-        var path = Literal(pattern) ?? model.GetConstantValue(pattern).Value as string;
+        var path = TextValue(model, pattern);
         if (path == null)
         {
             Warnings.Add($"{call.SyntaxTree.FilePath}:{Line(call)} dynamic route.");
             path = pattern.ToString();
         }
         if (call.Expression is MemberAccessExpressionSyntax member)
-        {
-            ExpressionSyntax? receiver = member.Expression;
-            for (int i = 0; i < 16; i++)
-            {
-                if (receiver is IdentifierNameSyntax ident && model.GetSymbolInfo(ident).Symbol is ILocalSymbol local)
-                    receiver = (local.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() as VariableDeclaratorSyntax)?.Initializer?.Value;
-                if (receiver is not InvocationExpressionSyntax group || ShortName(group.Expression) != "MapGroup") break;
-                path = Route(Literal(group.ArgumentList.Arguments.FirstOrDefault()?.Expression) ?? "{group}", path);
-                receiver = (group.Expression as MemberAccessExpressionSyntax)?.Expression;
-            }
-        }
+            path = GroupedRoute(model, member.Expression, path);
         var handler = args[^1].Expression;
         var parameters = handler switch
         {
@@ -193,14 +190,25 @@ sealed partial class Analyzer(Projects projects)
             SimpleLambdaExpressionSyntax s => Parameters([s.Parameter]),
             _ => Array.Empty<Parameter>()
         };
-        Register(new($"endpoint:{verb}:{path}", verb, path, "Minimal API", call,
-            handler, parameters, model, null));
+        var id = $"endpoint:{verb}:{path}";
+        // Separate test hosts can intentionally reuse the very same URL.
+        // Give each test's endpoint an identity stable under line movement.
+        if (call.Ancestors().OfType<MethodDeclarationSyntax>().FirstOrDefault() is { } enclosing &&
+            model.GetDeclaredSymbol(enclosing) is { } method && methods.TryGetValue(method, out var host) &&
+            host.Entry == "TEST") id += "@" + host.Id;
+        Register(new(id, verb, path, "Minimal API", call, handler, parameters, model, null));
     }
 
     public List<Node> Analyze()
     {
         IndexRegistrations();
-        var items = definitions.Values.OrderBy(d => d.Entry == "TEST").ToArray();
+        BindServiceOperations();
+        BindEvents();
+        BindCallbacks();
+        IndexConstructions();
+        bool TestEntry(Definition def) => def.Entry == "TEST" ||
+            def.Entry.Length != 0 && projects.IsVerification(def.Source.SyntaxTree);
+        var items = definitions.Values.OrderBy(TestEntry).ToArray();
         var result = new Node[items.Length];
         Parallel.For(0, items.Length, i =>
         {
@@ -217,7 +225,7 @@ sealed partial class Analyzer(Projects projects)
             }
             else
             {
-                var body = def.Body is LambdaExpressionSyntax lambda ? lambda.Body : def.Body!;
+                var body = Scope(def)!;
                 if (body is ExpressionSyntax expr && def.Symbol?.ReturnsVoid == true)
                 {
                     steps = Effect(def.Model, expr).ToArray();
@@ -240,24 +248,30 @@ sealed partial class Analyzer(Projects projects)
             var normalized = string.Join('\0', tokens.Select(t => t.Text));
             // Registration-only changes affect callers too. Exclude source
             // locations, comments and measured counts from semantic identity.
-            var links = allSteps.Select(s => s.Choices == null ? s.Target : DispatchIdentity(s));
+            var links = allSteps.Select(s => s.Callback is { } callback ?
+                $"{s.Target}|{callback.Via}|{callback.Parameter}|{callback.Conditional}|{callback.Guard}" :
+                s.Choices == null ? s.Target : DispatchIdentity(s));
+            var exposures = operations.GetValueOrDefault(def.Id);
             var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-                def.Label + "\0" + normalized + "\0" + string.Join('\0', links))));
+                def.Label + "\0" + normalized + "\0" + string.Join('\0', links) + ExposureIdentity(exposures))));
             var first = source is CompilationUnitSyntax cu ? (SyntaxNode)cu.Members.OfType<GlobalStatementSyntax>().First() : source;
             result[i] = new(def.Id, fingerprint, def.Entry, def.Label, def.Owner, source.SyntaxTree.FilePath,
-                Line(first), code, parameters, steps, targets, def.Entry == "" ? null : def.Symbol?.Name, projects.Owner(source.SyntaxTree));
+                Line(first), code, parameters, steps, targets, def.Entry == "" ? null : def.Symbol?.Name, projects.Owner(source.SyntaxTree))
+                { Exposures = exposures };
+            if (TestEntry(def)) result[i] = result[i] with { EntryGroup = "Tests" };
         });
-        return result.ToList();
+        return result.Concat(sql.Nodes()).ToList();
     }
 
-    static string DispatchIdentity(Step step) => System.Text.Json.JsonSerializer.Serialize(new
+    string DispatchIdentity(Step step) => System.Text.Json.JsonSerializer.Serialize(new
     {
         step.Contract,
         Candidates = step.Choices!.Select(c => new
         {
             c.Target,
             c.Binding,
-            Registrations = c.Registrations?.Select(r => new
+            Origins = c.Origins?.Select(o => new { o.Implementation, o.Via, o.Guard, o.Components }),
+            Registrations = (c.Registrations ?? c.RegistrationRefs?.Select(i => records[i].Declaration))?.Select(r => new
             {
                 r.Service,
                 r.Implementation,

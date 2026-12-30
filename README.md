@@ -4,11 +4,11 @@
 
 # Xray for C#
 
-**Follow C# calls across projects, interfaces, and injected services.**
+**Trace a request from its public endpoint through C# services to the SQL it uses.**
 
 [![View C# provider test runs][tests-badge]][tests] [![.NET 10][dotnet-badge]][dotnet] [![Snapshot v1][snapshot-badge]][snapshot]
 
-[Quick start](#quick-start) · [Runtime](docs/runtime.md) · [Release notes](CHANGELOG.md)
+[Quick start](#quick-start) · [Analysis coverage](docs/analysis.md) · [Runtime](docs/runtime.md) · [Release notes](CHANGELOG.md)
 
 </div>
 
@@ -65,13 +65,19 @@ Open `reports/checkout.html` and select **Runtime → POST /api/orders**. Switch
 
 In **Changes**, select `CheckoutService.PlaceAsync`. The method body is identical in both revisions. The [registration diff](CHANGELOG.md#an-unchanged-method-with-a-new-binding) shows why Xray flags it for review.
 
-## What the provider can resolve
+## Explore a layered application
 
-- **Entry points** include ASP.NET Core controllers, Minimal APIs, startup code, hosted workers, desktop actions, and common test methods.
-- **Calls and decisions** include overloads, extension methods, constructors, accessors, guards, returns, and simple switch expressions.
-- **Service bindings** include interface and virtual dispatch, keyed services, injected collections, open generics, and common Microsoft DI registration patterns.
+Scan the common parent of your hosts, application, adapters, and database scripts. If the checkout also contains tests, **Overview → Entry points** opens on the application. Choose **Include tests** to browse the test hosts and methods. The [project discovery guide](docs/analysis.md) explains how Xray keeps test doubles out of application calls.
 
-A static binding is a possible target. Factories, generated code, and runtime configuration can change the result. Test counts describe only the selected runs. See [analysis coverage](docs/analysis.md) and [instrumenting xUnit or a console app](docs/runtime.md).
+| Question | Where to look |
+| --- | --- |
+| Which public operations use this method? | **Overview → Entry points** lists ASP.NET Core routes, CoreWCF and WCF service bindings, startup, jobs, desktop actions, and tests. Search by contract, operation name, or address. |
+| Where does the wrapper call my code? | **Code map** links a delegated call to its callback and the wrapper's invocation site. Callers sharing a wrapper keep their own callbacks. |
+| Which implementation handles this request? | Select the call to inspect DI registrations, factory guards, and constructor arguments. **Run scenario** can follow simple conditions or let you explore an explicit assumption. |
+| Who depends on a stored procedure? | **Overview → Dependencies** links SQL definitions to matching calls. **Changes** follows those links back to potential callers in either revision. |
+| What ran in a test? | **Runtime** shows recorded calls and branch counts. **Changes → Observed callers** adds paths to edits that the static graph missed. |
+
+Static results describe possible behavior. Dynamic SQL, external hosts, and feature flags may need a targeted test. See [analysis limits](docs/analysis.md) and [instrumenting xUnit or a console app](docs/runtime.md).
 
 ## Use with Xray Core
 
@@ -86,7 +92,7 @@ Install the provider in an existing Core build to generate reports directly from
 Keep the launcher and its `csharp/` directory together. The provider needs the .NET 10 runtime. See the [GitHub Actions guide](https://github.com/Hubert-Rybak/xray-core/blob/master/docs/ci.md) for a source-only PR workflow.
 
 > [!IMPORTANT]
-> Scans can include files ignored by Git. Snapshots and reports contain source excerpts and file paths. Share them only with people who have access to the code.
+> Scans can include files ignored by Git. Snapshots and reports contain C# source, SQL text, and file paths. Share them only with people who have access to the code.
 
 ## Contributing
 

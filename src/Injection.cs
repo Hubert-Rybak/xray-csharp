@@ -40,6 +40,14 @@ sealed partial class Analyzer
                 return new(arg == null ? Dynamic : model.GetConstantValue(arg).Value?.ToString() ?? Dynamic);
             }
             if (name is "GetService" or "GetRequiredService" or "GetServices") return new(null);
+            if (ActivationType(model, resolve) != null)
+            {
+                var args = resolve.ArgumentList.Arguments;
+                var key = args.FirstOrDefault()?.Expression;
+                if (name is "ResolveNamed" or "ResolveKeyed" || name == "Resolve" && Literal(key) != null)
+                    return new(TextValue(model, key) ?? Dynamic);
+                return new(null);
+            }
         }
         var symbol = model.GetSymbolInfo(receiver).Symbol;
         if (symbol == null) return null;

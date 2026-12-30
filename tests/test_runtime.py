@@ -24,6 +24,17 @@ with tempfile.TemporaryDirectory(prefix='Xray sample ') as path:
     tmp = Path(path)
     source = tmp / 'source tree'
     shutil.copytree(sample, source, ignore=shutil.ignore_patterns('obj', 'bin'))
+    # The semicolon's newline must follow the generated property's outer brace.
+    # Otherwise the C# compiler sees a closing brace before the #endregion directive.
+    (source / 'Host/RegionProperties.cs').write_text(
+        """internal static class RegionProperties
+{
+    #region Values
+    public static int Value => 1; // keep the directive on its own line
+    #endregion
+}
+"""
+    )
     original = {p: p.read_bytes() for p in source.rglob('*') if p.is_file()}
     tools = tmp / 'providers'
     run(root / 'build.sh', tools)
@@ -41,6 +52,7 @@ with tempfile.TemporaryDirectory(prefix='Xray sample ') as path:
     def symbol(owner):
         return nodes[owner]['id']
 
+    assert nodes['RegionProperties']['label'] == 'get Value'
     service = nodes['CheckoutService']
     assert service['project'] == 'Application/Application.csproj'
     assert nodes['OrdersController']['targets'] == [symbol('CheckoutService')]

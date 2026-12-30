@@ -39,9 +39,10 @@ void Profile(string stage)
 var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[0]));
 var files = Sources(root).Order(StringComparer.Ordinal).ToArray();
 var paths = files.Where(p => p.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)).ToArray();
-if (paths.Length == 0)
+var scripts = files.Where(p => p.EndsWith(".sql", StringComparison.OrdinalIgnoreCase)).ToArray();
+if (paths.Length == 0 && (scripts.Length == 0 || instrument))
 {
-    Console.Error.WriteLine("No C# source files found.");
+    Console.Error.WriteLine(instrument ? "Instrumentation requires C# source." : "No C# or SQL source files found.");
     return 1;
 }
 var trees = new SyntaxTree[paths.Length];
@@ -53,8 +54,9 @@ Parallel.For(0, paths.Length, i =>
 });
 
 Profile("parse");
-var projects = new Projects(root, trees, files.Except(paths).ToArray());
-var analyzer = new Analyzer(projects);
+var projects = new Projects(root, trees, files.Where(p => p.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)).ToArray(), scripts);
+var sql = new SqlIndex(root, scripts, projects);
+var analyzer = new Analyzer(projects, sql);
 foreach (var tree in trees)
 {
     var errors = tree.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
@@ -70,7 +72,9 @@ var report = new
     provider = "csharp",
     language = "C#",
     name = args.Length == 3 ? args[2] : new DirectoryInfo(root).Name,
-    files = paths.Length,
+    files = paths.Length + scripts.Length,
+    sourceKinds = new[] { new { label = "C#", files = paths.Length }, new { label = "SQL", files = scripts.Length } }
+        .Where(k => k.files > 0),
     projects = projects.Items,
     registrations = analyzer.Registrations,
     warnings = analyzer.Warnings.Order(StringComparer.Ordinal),
@@ -99,7 +103,7 @@ else
     JsonSerializer.Serialize(output, report, options);
 }
 Profile("serialize");
-Console.Error.WriteLine($"{paths.Length} files, {nodes.Count} symbols, {nodes.Count(n => n.Entry != "")} entry points, {analyzer.Warnings.Count} warnings");
+Console.Error.WriteLine($"{paths.Length + scripts.Length} files, {nodes.Count} symbols, {nodes.Count(n => n.Entry != "")} entry points, {analyzer.Warnings.Count} warnings");
 return 0;
 
 static IEnumerable<string> Sources(string directory)
@@ -115,6 +119,7 @@ static IEnumerable<string> Sources(string directory)
             foreach (var nested in Sources(path)) yield return nested;
         }
         else if (name.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
+                 name.EndsWith(".sql", StringComparison.OrdinalIgnoreCase) ||
                  (name.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) && !name.EndsWith(".g.cs")))
             yield return path;
     }

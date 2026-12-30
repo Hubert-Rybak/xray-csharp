@@ -23,7 +23,21 @@ sealed partial class Analyzer
                         !symbol.IsSealed && symbol.ContainingType.SpecialType != SpecialType.System_Object &&
                         Receiver(expression) is not BaseExpressionSyntax)))
                 return Dispatch(model, expression, symbol);
-            if (methods.TryGetValue(key, out var direct)) return new(direct, "symbol", Reduced: symbol.ReducedFrom != null);
+            if (methods.TryGetValue(key, out var direct))
+            {
+                // A sealed or non-virtual method has one implementation, but
+                // its receiver can still carry different constructor arguments.
+                if (!symbol.IsStatic && symbol.ContainingType != null && symbol.MethodKind == MethodKind.Ordinary &&
+                    Receiver(expression) is InvocationExpressionSyntax factory)
+                {
+                    var source = FactorySources(model, factory, projects.Owner(expression.SyntaxTree));
+                    var origins = source.Sites.Where(s => s.Origin.Site != null).Select(s => s.Origin).ToArray();
+                    if (origins.Length > 0)
+                        return new(direct, "symbol", [new(direct.Id, "factory return", Origins: origins)],
+                            symbol.ContainingType.ToDisplayString());
+                }
+                return new(direct, "symbol", Reduced: symbol.ReducedFrom != null);
+            }
             return new(null, null);
         }
         // A method group on an unresolved ASP.NET builder has no delegate type.
@@ -38,6 +52,8 @@ sealed partial class Analyzer
     {
         LiteralExpressionSyntax l when l.IsKind(SyntaxKind.NullLiteralExpression) => new { literal = true, isNull = true },
         LiteralExpressionSyntax l => new { literal = true, value = l.Token.Value },
+        InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax
+            { Name.Identifier.ValueText: "ConfigureAwait" } access } => Value(access.Expression),
         InvocationExpressionSyntax call => new { result = call.Span.End },
         IdentifierNameSyntax id => new { path = id.Identifier.ValueText },
         MemberAccessExpressionSyntax m when m.DescendantNodes().All(n => n is IdentifierNameSyntax or MemberAccessExpressionSyntax)
@@ -55,10 +71,12 @@ sealed partial class Analyzer
     };
 
     static bool Traverse(SyntaxNode n) =>
-        n is not (AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax or TypeDeclarationSyntax);
+        n is not (AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax or TypeDeclarationSyntax or
+            InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } });
 
     bool IsPropertyReference(ExpressionSyntax e) => properties.Count > 0 && e switch
     {
+        _ when e.Parent is InvocationExpressionSyntax call && call.Expression == e => false,
         MemberAccessExpressionSyntax member => properties.Contains(member.Name.Identifier.ValueText),
         IdentifierNameSyntax id when id.Parent is not MemberAccessExpressionSyntax => properties.Contains(id.Identifier.ValueText),
         _ => false
@@ -68,37 +86,65 @@ sealed partial class Analyzer
     {
         if (source is LiteralExpressionSyntax or ThisExpressionSyntax or BaseExpressionSyntax) yield break;
         var expressions = source.DescendantNodesAndSelf(Traverse)
-            .OfType<ExpressionSyntax>().Where(x => x is InvocationExpressionSyntax or BaseObjectCreationExpressionSyntax || IsPropertyReference(x))
+            .OfType<ExpressionSyntax>().Where(x => x is InvocationExpressionSyntax or BaseObjectCreationExpressionSyntax ||
+                x is AssignmentExpressionSyntax { Left: MemberAccessExpressionSyntax { Name.Identifier.ValueText: "CommandText" } } ||
+                IsPropertyReference(x))
             .OrderBy(x => x.Span.End);
         foreach (var e in expressions)
         {
+            if (e is AssignmentExpressionSyntax assignmentText)
+            {
+                foreach (var dependency in SqlDependencies(model, assignmentText)) yield return dependency;
+                continue;
+            }
+            if (e is InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } })
+                continue;
+            if (e is not (InvocationExpressionSyntax or BaseObjectCreationExpressionSyntax) &&
+                model.GetSymbolInfo(e).Symbol is not IPropertySymbol) continue;
             var resolved = Resolve(model, e);
             var target = resolved.Target;
-            if (target == null && resolved.Choices == null && e is not InvocationExpressionSyntax) continue;
-            var arguments = (e as InvocationExpressionSyntax)?.ArgumentList ?? (e as BaseObjectCreationExpressionSyntax)?.ArgumentList;
-            Dictionary<string, object?>? values = null;
-            if (target != null && arguments != null)
+            if (target == null && resolved.Choices == null && e is not InvocationExpressionSyntax)
             {
-                values = new();
+                if (e is BaseObjectCreationExpressionSyntax)
+                    foreach (var dependency in SqlDependencies(model, e)) yield return dependency;
+                continue;
+            }
+            var arguments = (e as InvocationExpressionSyntax)?.ArgumentList ?? (e as BaseObjectCreationExpressionSyntax)?.ArgumentList;
+            Dictionary<string, object?>? Arguments(Definition? method)
+            {
+                if (method == null || arguments == null) return null;
+                var args = new Dictionary<string, object?>();
                 var offset = 0;
                 if (e is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax access } &&
-                    resolved.Reduced && target.Parameters.Length > 0)
+                    resolved.Reduced && method.Parameters.Length > 0)
                 {
-                    values[target.Parameters[0].Name] = Value(access.Expression);
+                    args[method.Parameters[0].Name] = Value(access.Expression);
                     offset++;
                 }
                 for (int i = 0; i < arguments.Arguments.Count; i++)
                 {
                     var arg = arguments.Arguments[i];
-                    var name = arg.NameColon?.Name.Identifier.ValueText ?? target.Parameters.ElementAtOrDefault(i + offset)?.Name;
-                    if (name != null) values[name] = Value(arg.Expression);
+                    var name = arg.NameColon?.Name.Identifier.ValueText ?? method.Parameters.ElementAtOrDefault(i + offset)?.Name;
+                    if (name != null) args[name] = Value(arg.Expression);
                 }
+                return args;
             }
+            var values = Arguments(target);
+            var choices = target == null && resolved.Choices != null
+                ? resolved.Choices.Select(c => c with { Args = Arguments(definitions[c.Target]) }).ToArray()
+                : resolved.Choices;
             if (target?.Symbol?.MethodKind == MethodKind.PropertySet && e.Parent is AssignmentExpressionSyntax assignment)
                 values = new() { ["value"] = Value(assignment.Right) };
             var nameText = e is InvocationExpressionSyntax invocation ? invocation.Expression.ToString() : target?.Label ?? e.ToString();
-            yield return new("call", nameText, Line(e), target?.Id, Args: values, Binding: resolved.Reason,
-                Result: target != null ? e.Span.End : null, Choices: resolved.Choices, Contract: resolved.Contract);
+            callbacks.TryGetValue(e, out var invoked);
+            if (invoked == null || invoked[0].Callback!.Via != "delegate")
+                yield return new("call", nameText, Line(e), target?.Id, Args: values, Binding: resolved.Reason,
+                    Result: target != null || choices != null ? e.Span.End : null, Choices: choices, Contract: resolved.Contract);
+            if (invoked != null)
+                foreach (var callback in invoked) yield return callback;
+            if (activations.TryGetValue(e, out var activation)) yield return activation;
+            if (e is InvocationExpressionSyntax or BaseObjectCreationExpressionSyntax)
+                foreach (var dependency in SqlDependencies(model, e)) yield return dependency;
         }
     }
 
