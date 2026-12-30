@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/xray.png" alt="Xray logo" width="80" height="80">
+
 # Xray for C#
 
 **Follow C# calls across projects, interfaces, and injected services.**
