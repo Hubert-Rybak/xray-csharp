@@ -6,11 +6,12 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-subprocess.run(['dotnet', 'build', str(root/'src'), '-c', 'Release'], check=True)
-plugin = root/'src/bin/Release/net10.0/xray-csharp.dll'
 
 with tempfile.TemporaryDirectory() as temp:
     tmp = Path(temp)
+    providers = tmp/'installed providers'
+    subprocess.run([root/'build.sh', providers], check=True)
+    plugin = providers/'xray-provider-csharp'
     source = tmp/'source'
     shutil.copytree(root/'tests/App', source)
     for skip in ['obj', 'bin', '.hidden', 'node_modules']:
@@ -21,10 +22,11 @@ with tempfile.TemporaryDirectory() as temp:
 
     def scan():
         output = tmp/'out.json'
-        subprocess.run(['dotnet', str(plugin), str(source), str(output), 'Demo'], check=True)
+        subprocess.run([str(plugin), str(source), str(output), 'Demo'], check=True)
         return json.loads(output.read_text())
 
     report = scan()
+    assert report['provider'] == 'csharp' and report['language'] == 'C#'
     assert report['files'] == 2 and not report['warnings']
     assert scan() == report
     nodes = {n['id']:n for n in report['nodes']}
@@ -43,6 +45,9 @@ with tempfile.TemporaryDirectory() as temp:
     switch = nodes['M:Demo.Invoice.Category(System.Int32)']['steps'][0]
     assert switch['text'] == 'id == 1' and switch['no'][0]['text'] == 'id == 2'
     assert nodes['M:Demo.Rules.Recurse']['targets'] == ['M:Demo.Rules.Recurse']
+    get = nodes['M:Demo.PaymentsController.Get(System.Int32)']
+    assert get['symbol'] == 'Get' and get['entryGroup'] == 'API endpoints'
+    assert get['parameters'][0]['example'] == 1
     assert nodes['M:Demo.PaymentsController.Get(System.Int32)']['label'] == '/api/Payments/{id}'
     assert nodes['M:Demo.PaymentsController.Post(System.Int32)']['label'] == '/pay'
     assert {'MAIN','UI','CMD','GET','POST'} == {n['entry'] for n in nodes.values() if n['entry']}

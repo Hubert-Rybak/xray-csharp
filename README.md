@@ -1,40 +1,70 @@
-# xray-csharp
+# Xray for C#
 
-A source-only C# analyzer for [xray-core](https://github.com/Hubert-Rybak/xray-core). It uses the Roslyn assemblies that ship with the .NET 10 SDK. It emits a deterministic [v1 snapshot](https://github.com/Hubert-Rybak/xray-core/blob/master/PROTOCOL.md) with logical entry points, symbol identities, calls, branch steps, source locations and code excerpts.
+[![C# provider tests](https://github.com/Hubert-Rybak/xray-csharp/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/Hubert-Rybak/xray-csharp/actions/workflows/test.yml)
+[![.NET 10](https://img.shields.io/badge/.NET-10-512bd4)](https://dotnet.microsoft.com/download/dotnet/10.0)
+[![Snapshot v1](https://img.shields.io/badge/snapshot-v1-285add)](https://github.com/Hubert-Rybak/xray-core/blob/master/PROTOCOL.md)
 
-## Use
+**The C# language provider for [Xray Core](https://github.com/Hubert-Rybak/xray-core).** The provider uses Roslyn to find entry points, decisions and calls in C# source. It produces a JSON snapshot without restoring, building or running the application. Xray Core turns the snapshot into an interactive map or a pull request diff.
+
+[Quick start](#quick-start) · [Analysis coverage](docs/analysis.md) · [GitHub Actions](https://github.com/Hubert-Rybak/xray-core/blob/master/docs/ci.md) · [Contributing](CONTRIBUTING.md)
+
+![Xray comparing the old and new member discount thresholds and listing the three affected entry points](docs/discount-diff.png)
+
+A change to one discount threshold reaches two API routes and a desktop checkout handler. The provider records the source relationships. The core follows them back to callers in both revisions.
+
+## Quick start
+
+### Create a snapshot
+
+Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). The provider uses the compiler assemblies bundled with the SDK. The commands below use Bash on Linux.
 
 ```bash
-dotnet build src -c Release
-dotnet src/bin/Release/net10.0/xray-csharp.dll tests/App snapshot.json Demo
-python3 tests/test_plugin.py
-```
-
-The arguments are the source root, output JSON path and optional repository label. Set `XRAY_TIMINGS=1` for stage timings. To produce an interactive report, place the two repositories side by side and run the following from the core checkout.
-
-```bash
+git clone https://github.com/Hubert-Rybak/xray-csharp.git
+cd xray-csharp
 ./build.sh
-build/xray map ../xray-csharp/tests/App demo.html
-build/xray map /path/to/pr/head changes.html /path/to/merge/base
+build/providers/xray-provider-csharp tests/App demo.json Demo
 ```
 
-No restore or build of the inspected project takes place. Scan only directories you intend to include. Symbol bodies are embedded in the snapshot and final report. Ignored files in Git may still be read. Dot-prefixed paths, symlinks, bin, obj, packages, node_modules and files ending in .g.cs are skipped. A directory without any matching C# files fails the scan. Use a fresh checkout in CI.
+Open `demo.json` to inspect the result. The arguments are the source directory, the output file and an optional display name. Replace `tests/App` with a project or solution directory. A project file is optional.
 
-## What appears in the map
+### Open an interactive report
 
-- Attribute-routed controller methods with common HTTP verb attributes, controller prefixes and controller/action tokens. The first HTTP verb is used if multiple verbs are declared.
-- Minimal API MapGet, MapPost, MapPut, MapDelete, MapPatch and MapHead calls with lambda or method-group handlers. Simple literal MapGroup prefixes are followed.
-- Static Main, top-level startup statements, event-handler conventions, RelayCommand and Command attributes, and ICommand.Execute.
-- Methods, constructors, local functions and custom property accessors. Auto-properties without a body are not separate nodes.
-- Resolved method calls including overloads, simple constructors and accessors. A single source implementation of an interface is marked as a possible target. Ambiguous interface dispatch is left unresolved with a warning. A single Roslyn candidate is marked as inferred.
-- If/else, return, throw, simple assignments, return-position ternaries and small constant-pattern switch expressions. Other control blocks such as loops and try/catch retain source and possible calls for review.
+From the `xray-csharp` checkout, install the [core build prerequisites](https://github.com/Hubert-Rybak/xray-core#quick-start) and run the following.
 
-## How to interpret results
+```bash
+git clone https://github.com/Hubert-Rybak/xray-core.git ../xray-core
+../xray-core/build.sh --with-provider .
+../xray-core/build/xray render demo.json demo.html
+../xray-core/build/xray map --provider csharp tests/App map.html
+```
 
-Files are parsed concurrently and then bound as **one** compilation with common SDK implicit usings and a small set of framework references. Body analysis is parallel with stable output ordering. No project files, analyzers, generated build outputs, NuGet dependencies or runtime configuration are loaded. This favors fast scans of unbuilt source. Multiple projects with conflicting names, custom compilation symbols, partial types, source generators, advanced route conventions, reflection, DI containers and event wiring can limit coverage. UI actions are inferred from source conventions. XAML and resources are not parsed. Anonymous callbacks outside supported route handlers are not analyzed as independent flows.
+Open `map.html` and select **GET /api/v1/orders/{id}**. Follow the call into **Service.Find**, then **Rules.Accept**. The provider marks the interface binding as a possible implementation.
 
-The scanner reports syntax errors and selected ambiguities. A zero warning count is not proof of complete binding. Conditional access, short-circuit operands, higher-order calls, compound assignments, property side effects and nested expressions are approximate. A call shown in a condition might never run for a particular input. Scenario simulation is a review aid and cannot prove runtime behavior.
+### Compare revisions
 
-Stable IDs generally use compiler documentation signatures. Minimal routes use verb and route. Duplicate identities use a path suffix and raise a warning. Fingerprints include source token text without comments and ordinary formatting, the label and call bindings. A changed class route can therefore affect the endpoint even if its method body is unchanged. Renames, project moves, signature changes and duplicate declarations can change IDs.
+```bash
+../xray-core/build/xray map --provider csharp /path/to/head diff.html /path/to/base
+```
 
-The fixtures under `tests/App` are deliberately source-only. The Python test checks route discovery, overloaded calls, recursion, interface ambiguity, switch and property relationships, deterministic output, comment-insensitive fingerprints, file exclusions and partial syntax errors.
+The current directory tree comes first. For a working example with two generated snapshots, run `../xray-core/examples/demo.sh` and open `../xray-core/reports/storefront.html`.
+
+## What gets mapped?
+
+| C# construct | What appears in Xray |
+| --- | --- |
+| ASP.NET controller actions, minimal APIs and simple route groups | HTTP verbs, routes, parameters and handlers |
+| Startup code, event handlers and commands | Entry points grouped by functionality |
+| Methods, constructors, local functions and custom accessors | Symbols, source locations and internal calls |
+| Conditions, returns, throws and simple switch expressions | Decisions, exits and structured expressions for scenarios |
+
+The provider binds source files in a single compilation. Runtime dependency injection, generated code and missing references can leave calls unresolved. Read [coverage and limitations](docs/analysis.md) before relying on impact results.
+
+## Provider contract
+
+The provider ID is `csharp`. Its executable implements the same [snapshot v1 protocol](https://github.com/Hubert-Rybak/xray-core/blob/master/PROTOCOL.md) as other Xray providers. To add it to an existing installation, run `./build.sh /path/to/xray/build/providers` and keep the launcher with its `csharp/` payload. Runtime use needs .NET 10.
+
+Snapshots and HTML reports contain source excerpts and file paths. Limit access to the same audience as the code. Files ignored by Git can still be scanned.
+
+## Contributing
+
+See the [contributor guide](CONTRIBUTING.md) to run tests or add a new C# construct. For a missing edge or incorrect route, [open an issue](https://github.com/Hubert-Rybak/xray-csharp/issues) with a small, sanitized example and the relationship you expected.

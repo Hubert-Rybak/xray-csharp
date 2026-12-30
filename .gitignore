@@ -1,3 +1,9 @@
 bin/
 obj/
 out/
+/build/
+
+# Local output from documented examples
+/demo.json
+/demo.html
+/map.html

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(cd -- "$(dirname -- "$0")" && pwd)
+exec dotnet "$dir/csharp/xray-csharp.dll" "$@"

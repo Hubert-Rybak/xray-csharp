@@ -58,6 +58,8 @@ Profile("analyze");
 var report = new
 {
     version = 1,
+    provider = "csharp",
+    language = "C#",
     name = args.Length == 3 ? args[2] : new DirectoryInfo(root).Name,
     files = paths.Length,
     warnings = analyzer.Warnings.Order(StringComparer.Ordinal),

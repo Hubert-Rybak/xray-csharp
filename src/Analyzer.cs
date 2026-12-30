@@ -213,7 +213,7 @@ sealed partial class Analyzer(CSharpCompilation compilation)
                 def.Label + "\0" + normalized + "\0" + string.Join('\0', Flatten(steps).Select(s => s.Target)))));
             var first = source is CompilationUnitSyntax cu ? (SyntaxNode)cu.Members.OfType<GlobalStatementSyntax>().First() : source;
             result[i] = new(def.Id, fingerprint, def.Entry, def.Label, def.Owner, source.SyntaxTree.FilePath,
-                Line(first), code, parameters, steps, targets);
+                Line(first), code, parameters, steps, targets, def.Entry == "" ? null : def.Symbol?.Name);
         });
         return result.ToList();
     }
