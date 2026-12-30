@@ -61,7 +61,10 @@ with tempfile.TemporaryDirectory() as temp:
     logic.write_text(code+'\npublic class Other : IService { public int Find(int key) => 0; }')
     ambiguous = scan()
     assert any('Multiple implementations' in w for w in ambiguous['warnings'])
-    assert not next(n for n in ambiguous['nodes'] if n['id']==route['id'])['targets']
+    ambiguous_route = next(n for n in ambiguous['nodes'] if n['id']==route['id'])
+    assert len(ambiguous_route['targets']) == 2
+    assert 'target' not in ambiguous_route['steps'][0]
+    assert len(ambiguous_route['steps'][0]['choices']) == 2
     logic.write_text(code+'\nclass Broken { void Missing(')
     assert any('syntax errors' in w for w in scan()['warnings'])
 print('C# analysis tests passed')

@@ -11,3 +11,7 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: python3 tests/test_plugin.py
+      - run: python3 tests/test_dispatch.py
+      - run: python3 tests/test_runtime.py
+      - run: python3 tests/test_endpoints.py
+      - run: python3 tests/test_vstest.py

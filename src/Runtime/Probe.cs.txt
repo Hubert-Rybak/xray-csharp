@@ -1,0 +1,119 @@
+// Compiled only when an instrumented build explicitly imports Xray.targets.
+// Shared BCL types let every project in the process use the same async context.
+#nullable enable
+using System;
+using System.IO;
+using System.Linq;
+using System.Collections.Concurrent;
+using System.Threading;
+using System.Text.Json;
+using State = System.Tuple<System.Threading.AsyncLocal<(int Parent, int Entry)>,
+    System.Collections.Concurrent.ConcurrentDictionary<(int From, int To, int Entry), long>,
+    System.Collections.Concurrent.ConcurrentDictionary<(int Symbol, int Decision, bool Taken, int Entry), long>,
+    System.Action>;
+
+namespace Xray.Generated
+{
+    internal static class Probe
+    {
+        private const string Plan = "__PLAN_ID__";
+        private static readonly State? Shared = Start();
+        private static readonly bool FlushRoots = Environment.GetEnvironmentVariable("XRAY_TRACE_FLUSH_ROOTS") == "1";
+
+        private static State? Start()
+        {
+            string? directory = Environment.GetEnvironmentVariable("XRAY_TRACE_DIR");
+            if (string.IsNullOrWhiteSpace(directory)) return null;
+            string? label = Environment.GetEnvironmentVariable("XRAY_TRACE_CASE");
+            var domain = AppDomain.CurrentDomain;
+            var key = "xray.trace.v1." + Plan;
+            lock (domain)
+            {
+                if (domain.GetData(key) is State existing) return existing;
+                var calls = new ConcurrentDictionary<(int From, int To, int Entry), long>();
+                var decisions = new ConcurrentDictionary<(int Symbol, int Decision, bool Taken, int Entry), long>();
+                var gate = new object();
+                var id = Guid.NewGuid().ToString("N") + ".xray.json";
+
+                // Some test hosts tear down the process during ProcessExit.
+                // Keep one last complete checkpoint per process. Reading the
+                // branches first guarantees their calls have been counted.
+                void Flush()
+                {
+                    lock (gate)
+                    {
+                        try
+                        {
+                            var branches = decisions.ToArray();
+                            var bytes = JsonSerializer.SerializeToUtf8Bytes(new
+                            {
+                                version = 1, plan = Plan, testCase = label,
+                                calls = calls.ToArray().Select(p => new
+                                {
+                                    from = p.Key.From, to = p.Key.To, entry = p.Key.Entry, count = p.Value
+                                }),
+                                decisions = branches.Select(p => new
+                                {
+                                    symbol = p.Key.Symbol, decision = p.Key.Decision, taken = p.Key.Taken,
+                                    entry = p.Key.Entry, count = p.Value
+                                })
+                            });
+                            Directory.CreateDirectory(directory);
+                            var file = Path.Combine(directory, id);
+                            File.WriteAllBytes(file + ".pending", bytes);
+                            File.Move(file + ".pending", file, true);
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.Error.WriteLine("Xray could not flush runtime observations: " + ex.Message);
+                        }
+                    }
+                }
+                var state = new State(new AsyncLocal<(int, int)>(), calls, decisions, Flush);
+                domain.SetData(key, state);
+                domain.ProcessExit += (_, _) => Flush();
+                return state;
+            }
+        }
+
+        public readonly struct Frame : IDisposable
+        {
+            private readonly (int Parent, int Entry) parent;
+            private readonly bool checkpoint;
+            internal Frame((int, int) previous, bool flush)
+            {
+                parent = previous;
+                checkpoint = flush;
+            }
+
+            public void Dispose()
+            {
+                if (Shared == null) return;
+                Shared.Item1.Value = parent;
+                if (checkpoint) Shared.Item4();
+            }
+        }
+
+        public static Frame Enter(int symbol, bool entry, bool test)
+        {
+            if (Shared == null) return default;
+            var parent = Shared.Item1.Value;
+            // Slot 0 is an empty async context. File indices start at zero.
+            Shared.Item2.AddOrUpdate((parent.Parent - 1, symbol, parent.Entry - 1), 1, (_, n) => n + 1);
+            Shared.Item1.Value = (symbol + 1, entry ? symbol + 1 : parent.Entry);
+            return new Frame(parent, test || (FlushRoots && parent.Parent == 0));
+        }
+
+        public static bool Condition(int symbol, int decision, bool value)
+        {
+            Branch(symbol, decision, value);
+            return value;
+        }
+
+        public static void Branch(int symbol, int decision, bool taken)
+        {
+            if (Shared != null)
+                Shared.Item3.AddOrUpdate((symbol, decision, taken, Shared.Item1.Value.Entry - 1), 1, (_, n) => n + 1);
+        }
+    }
+}

@@ -9,9 +9,13 @@ Use Bash, the .NET 10 SDK and Python 3.10+.
 ```bash
 dotnet build src -c Release
 python3 tests/test_plugin.py
+python3 tests/test_dispatch.py
+python3 tests/test_runtime.py
+python3 tests/test_endpoints.py
+python3 tests/test_vstest.py
 ```
 
-The test builds and invokes the packaged provider in a temporary directory. It checks route discovery, overloaded calls, recursion, interface ambiguity, switch and property relationships, deterministic output, comment-insensitive fingerprints, file exclusions and partial syntax errors.
+The source-only tests check routing, overloads, project boundaries, DI registrations, virtual and generic dispatch, stable fingerprints and malformed syntax. Runtime tests build and run the trusted checkout and concurrent ASP.NET fixtures in temporary directories. The VSTest check also restores the xUnit example packages from NuGet and verifies that repeated checkpoints produce one trace per process.
 
 ## Add a C# construct
 
@@ -27,4 +31,6 @@ python3 -m pip install jsonschema
 python3 ../xray-core/scripts/check_snapshot.py demo.json
 ```
 
-Preserve deterministic output and source-only operation. Avoid adding any build step that executes code from the repository under analysis. Never include a private application snapshot in an issue or pull request.
+For dispatch changes, see [Projects.cs](src/Projects.cs), [Dispatch.cs](src/Dispatch.cs) and [Injection.cs](src/Injection.cs). For probes, test both a normal console exit and a test host. Include a case where an implementation is never called. Keep the [runtime guide](docs/runtime.md) in sync with any new data collected.
+
+Preserve deterministic output and a source-only default. Only execute trusted fixtures in runtime tests. Never include a private application snapshot in an issue or pull request.

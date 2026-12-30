@@ -4,13 +4,13 @@
 [![.NET 10](https://img.shields.io/badge/.NET-10-512bd4)](https://dotnet.microsoft.com/download/dotnet/10.0)
 [![Snapshot v1](https://img.shields.io/badge/snapshot-v1-285add)](https://github.com/Hubert-Rybak/xray-core/blob/master/PROTOCOL.md)
 
-**The C# language provider for [Xray Core](https://github.com/Hubert-Rybak/xray-core).** The provider uses Roslyn to find entry points, decisions and calls in C# source. It produces a JSON snapshot without restoring, building or running the application. Xray Core turns the snapshot into an interactive map or a pull request diff.
+**Trace a C# feature from its entry point to the code that runs.** This provider builds a [map for Xray Core](https://github.com/Hubert-Rybak/xray-core) from Roslyn symbols, project references and dependency injection registrations. A normal scan reads source without restoring, building or running your application. For trusted test builds, optional probes show actual calls, callbacks and decision counts.
 
-[Quick start](#quick-start) · [Analysis coverage](docs/analysis.md) · [GitHub Actions](https://github.com/Hubert-Rybak/xray-core/blob/master/docs/ci.md) · [Contributing](CONTRIBUTING.md)
+[Quick start](#quick-start) · [Runtime guide](docs/runtime.md) · [Analysis coverage](docs/analysis.md) · [GitHub Actions](https://github.com/Hubert-Rybak/xray-core/blob/master/docs/ci.md) · [Contributing](CONTRIBUTING.md)
 
-![Xray comparing the old and new member discount thresholds and listing the three affected entry points](docs/discount-diff.png)
+![Xray following POST /api/orders through CheckoutService to two discount rules, a card payment, storage and a receipt callback](docs/checkout-runtime.png)
 
-A change to one discount threshold reaches two API routes and a desktop checkout handler. The provider records the source relationships. The core follows them back to callers in both revisions.
+Three checkout requests reached the same service. Two reached payment. One wrote an order and called the receipt handler through a delegate. Select an individual run to see where it stopped.
 
 ## Quick start
 
@@ -40,6 +40,26 @@ git clone https://github.com/Hubert-Rybak/xray-core.git ../xray-core
 
 Open `map.html` and select **GET /api/v1/orders/{id}**. Follow the call into **Service.Find**, then **Rules.Accept**. The provider marks the interface binding as a possible implementation.
 
+### Follow a layered application
+
+The [checkout example](examples/Checkout) has a host, application layer, contracts and infrastructure. This command builds and runs the example in a temporary directory. It uses the SDK and the ASP.NET Core shared framework.
+
+```bash
+./examples/trace-checkout.sh
+../xray-core/build/xray render reports/checkout.json reports/checkout.html reports/checkout-base.json
+```
+
+Open `reports/checkout.html` and try these questions.
+
+| Question | Where to look |
+| --- | --- |
+| How can the application call an adapter without referencing its project? | **Overview → Projects** shows references, source links and observed calls separately. Select **Infrastructure** next to **Application**. |
+| Which implementation handled payment? | **Overview → Registrations** lists the card and bank keys. In **Code map**, inspect the authorization call and its registration site. |
+| Why was no receipt created? | In **Runtime**, select `declined` or `empty` and compare the tree with `approved`. Select **CheckoutService.PlaceAsync** to inspect the decisions. |
+| What changed in the example PR? | **Changes** shows the payment lifetime change at the unchanged consumer. Select **Receipts.Record** for the changed condition and the observed caller. |
+
+The [runtime guide](docs/runtime.md) includes a working xUnit example, instrumentation commands for your own tests, trace privacy and coverage limits.
+
 ### Compare revisions
 
 ```bash
@@ -53,11 +73,15 @@ The current directory tree comes first. For a working example with two generated
 | C# construct | What appears in Xray |
 | --- | --- |
 | ASP.NET controller actions, minimal APIs and simple route groups | HTTP verbs, routes, parameters and handlers |
-| Startup code, event handlers and commands | Entry points grouped by functionality |
+| Startup code, hosted workers, event handlers and commands | Entry points grouped by functionality |
 | Methods, constructors, local functions and custom accessors | Symbols, source locations and internal calls |
 | Conditions, returns, throws and simple switch expressions | Decisions, exits and structured expressions for scenarios |
+| SDK projects and literal project references | Project boundaries and cross-project call relationships |
+| Interfaces, virtual members, injected collections and keyed services | Candidate implementations, registration lifetimes, keys, conditions and declaring methods |
+| Common test attributes | Test entry points and, when traced, their observed calls |
+| Opt-in test observations | Entry-specific links, branch outcomes and calls missing from the source graph |
 
-The provider binds source files in a single compilation. Runtime dependency injection, generated code and missing references can leave calls unresolved. Read [coverage and limitations](docs/analysis.md) before relying on impact results.
+Source analysis approximates build settings and container configuration. A candidate is a possible binding. A recorded count describes only the selected runs. See [coverage and limitations](docs/analysis.md) before relying on impact results.
 
 ## Provider contract
 

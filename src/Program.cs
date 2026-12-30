@@ -1,12 +1,31 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
+if (args is ["observe", var plan, var traces, var destination])
+{
+    try
+    {
+        Observations.Merge(plan, traces, destination);
+        return 0;
+    }
+    catch (Exception error) when (error is JsonException or IOException or InvalidOperationException or
+        KeyNotFoundException or InvalidDataException or FormatException or OverflowException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine($"Cannot import trace: {error.Message}");
+        return 1;
+    }
+}
+
+bool instrument = args.Length >= 3 && args[0] == "instrument";
+if (instrument) args = args[1..];
 if (args.Length is < 2 or > 3 || !Directory.Exists(args[0]))
 {
     Console.Error.WriteLine("Usage: xray-csharp SOURCE_DIR OUTPUT.json [DISPLAY_NAME]");
+    Console.Error.WriteLine("       xray-provider-csharp instrument SOURCE_DIR NEW_PLAN_DIR [DISPLAY_NAME]");
+    Console.Error.WriteLine("       xray-provider-csharp observe PLAN_DIR TRACE_DIR OUTPUT.json");
     return 2;
 }
 
@@ -17,8 +36,9 @@ void Profile(string stage)
         Console.Error.WriteLine($"{stage}: {clock.ElapsedMilliseconds} ms");
     clock.Restart();
 }
-var root = Path.GetFullPath(args[0]);
-var paths = Sources(root).Order(StringComparer.Ordinal).ToArray();
+var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[0]));
+var files = Sources(root).Order(StringComparer.Ordinal).ToArray();
+var paths = files.Where(p => p.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)).ToArray();
 if (paths.Length == 0)
 {
     Console.Error.WriteLine("No C# source files found.");
@@ -28,24 +48,13 @@ var trees = new SyntaxTree[paths.Length];
 Parallel.For(0, paths.Length, i =>
 {
     var file = Path.GetRelativePath(root, paths[i]).Replace(Path.DirectorySeparatorChar, '/');
-    trees[i] = CSharpSyntaxTree.ParseText(File.ReadAllText(paths[i]), path: file);
+    using var stream = File.OpenRead(paths[i]);
+    trees[i] = CSharpSyntaxTree.ParseText(SourceText.From(stream, checksumAlgorithm: SourceHashAlgorithm.Sha256), path: file);
 });
 
 Profile("parse");
-// Supply common SDK implicit usings for symbol binding in source-only scans.
-var globals = CSharpSyntaxTree.ParseText("""
-    global using System;
-    global using System.Collections.Generic;
-    global using System.Linq;
-    global using System.Threading;
-    global using System.Threading.Tasks;
-    """);
-var libraries = new[] { typeof(object), typeof(Enumerable), typeof(Console), typeof(System.Net.Http.HttpClient) }
-    .Select(t => t.Assembly.Location).Append(Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location)!, "System.Runtime.dll"));
-var compilation = CSharpCompilation.Create("Scan", trees.Append(globals),
-    libraries.Distinct().Select(p => MetadataReference.CreateFromFile(p)),
-    new CSharpCompilationOptions(OutputKind.ConsoleApplication));
-var analyzer = new Analyzer(compilation);
+var projects = new Projects(root, trees, files.Except(paths).ToArray());
+var analyzer = new Analyzer(projects);
 foreach (var tree in trees)
 {
     var errors = tree.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
@@ -62,15 +71,33 @@ var report = new
     language = "C#",
     name = args.Length == 3 ? args[2] : new DirectoryInfo(root).Name,
     files = paths.Length,
+    projects = projects.Items,
+    registrations = analyzer.Registrations,
     warnings = analyzer.Warnings.Order(StringComparer.Ordinal),
     nodes
 };
-using var output = File.Create(args[1]);
-JsonSerializer.Serialize(output, report, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
 {
     MaxDepth = 256,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-});
+};
+if (instrument)
+{
+    try
+    {
+        analyzer.Instrument(root, args[1], JsonSerializer.SerializeToUtf8Bytes(report, options), nodes);
+    }
+    catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine(error.Message);
+        return 1;
+    }
+}
+else
+{
+    using var output = File.Create(args[1]);
+    JsonSerializer.Serialize(output, report, options);
+}
 Profile("serialize");
 Console.Error.WriteLine($"{paths.Length} files, {nodes.Count} symbols, {nodes.Count(n => n.Entry != "")} entry points, {analyzer.Warnings.Count} warnings");
 return 0;
@@ -87,7 +114,8 @@ static IEnumerable<string> Sources(string directory)
         {
             foreach (var nested in Sources(path)) yield return nested;
         }
-        else if (name.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) && !name.EndsWith(".g.cs"))
+        else if (name.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
+                 (name.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) && !name.EndsWith(".g.cs")))
             yield return path;
     }
 }

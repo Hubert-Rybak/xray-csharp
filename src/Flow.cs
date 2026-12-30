@@ -4,43 +4,33 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 sealed partial class Analyzer
 {
-    (Definition? Target, string? Binding) Resolve(SemanticModel model, ExpressionSyntax expression)
+    Binding Resolve(SemanticModel model, ExpressionSyntax expression)
     {
         var info = model.GetSymbolInfo(expression);
-        if (info.Symbol is IPropertySymbol prop)
+        var symbol = info.Symbol switch
         {
-            var assignment = expression.Parent as AssignmentExpressionSyntax;
-            var accessor = assignment?.Left == expression ? prop.SetMethod : prop.GetMethod;
-            if (accessor != null && methods.TryGetValue(accessor.OriginalDefinition, out var property))
-                return (property, "symbol");
-        }
-        if (info.Symbol is IMethodSymbol symbol)
+            IPropertySymbol prop => expression.Parent is AssignmentExpressionSyntax a && a.Left == expression
+                ? prop.SetMethod : prop.GetMethod,
+            IMethodSymbol method => method,
+            _ => null
+        };
+        if (symbol != null)
         {
             var key = (symbol.ReducedFrom ?? symbol).OriginalDefinition;
-            if (methods.TryGetValue(key, out var direct)) return (direct, "symbol");
-            if (key.ContainingType?.TypeKind == TypeKind.Interface)
-            {
-                lock (implementations)
-                {
-                    if (!implementations.TryGetValue(key, out var implementation))
-                    {
-                        var candidates = byName.GetValueOrDefault(key.Name) ?? [];
-                        var matches = candidates.Where(d => SymbolEqualityComparer.Default.Equals(
-                            d.Symbol!.ContainingType.FindImplementationForInterfaceMember(key), d.Symbol)).ToArray();
-                        implementation = matches.Length == 1 ? matches[0] : null;
-                        implementations[key] = implementation;
-                        if (matches.Length > 1) lock (Warnings) Warnings.Add($"Multiple implementations of {key}. Dispatch left unresolved.");
-                    }
-                    if (implementation != null) return (implementation, "possible implementation");
-                }
-            }
-            return (null, null);
+            if (!symbol.IsStatic && symbol.ContainingType != null &&
+                (symbol.ContainingType.TypeKind == TypeKind.Interface ||
+                    ((symbol.IsAbstract || symbol.IsVirtual || symbol.IsOverride) &&
+                        !symbol.IsSealed && symbol.ContainingType.SpecialType != SpecialType.System_Object &&
+                        Receiver(expression) is not BaseExpressionSyntax)))
+                return Dispatch(model, expression, symbol);
+            if (methods.TryGetValue(key, out var direct)) return new(direct, "symbol", Reduced: symbol.ReducedFrom != null);
+            return new(null, null);
         }
         // A method group on an unresolved ASP.NET builder has no delegate type.
         var candidatesInSource = info.CandidateSymbols.OfType<IMethodSymbol>()
             .Select(s => methods.GetValueOrDefault(s.OriginalDefinition)).OfType<Definition>().Distinct().ToList();
-        if (candidatesInSource.Count == 1) return (candidatesInSource[0], "candidate");
-        return (null, null);
+        if (candidatesInSource.Count == 1) return new(candidatesInSource[0], "candidate");
+        return new(null, null);
     }
 
     // Only export a closed set of expressions. The viewer never evaluates source text.
@@ -53,6 +43,7 @@ sealed partial class Analyzer
         MemberAccessExpressionSyntax m when m.DescendantNodes().All(n => n is IdentifierNameSyntax or MemberAccessExpressionSyntax)
             => new { path = m.ToString() },
         ParenthesizedExpressionSyntax p => Value(p.Expression),
+        AwaitExpressionSyntax awaited => Value(awaited.Expression),
         PrefixUnaryExpressionSyntax p when p.OperatorToken.Text is "!" or "-" =>
             new { op = p.OperatorToken.Text, right = Value(p.Operand) },
         BinaryExpressionSyntax b when b.OperatorToken.Text is
@@ -75,13 +66,15 @@ sealed partial class Analyzer
 
     IEnumerable<Step> Calls(SemanticModel model, SyntaxNode source)
     {
+        if (source is LiteralExpressionSyntax or ThisExpressionSyntax or BaseExpressionSyntax) yield break;
         var expressions = source.DescendantNodesAndSelf(Traverse)
             .OfType<ExpressionSyntax>().Where(x => x is InvocationExpressionSyntax or BaseObjectCreationExpressionSyntax || IsPropertyReference(x))
             .OrderBy(x => x.Span.End);
         foreach (var e in expressions)
         {
-            var (target, binding) = Resolve(model, e);
-            if (target == null && e is not InvocationExpressionSyntax) continue;
+            var resolved = Resolve(model, e);
+            var target = resolved.Target;
+            if (target == null && resolved.Choices == null && e is not InvocationExpressionSyntax) continue;
             var arguments = (e as InvocationExpressionSyntax)?.ArgumentList ?? (e as BaseObjectCreationExpressionSyntax)?.ArgumentList;
             Dictionary<string, object?>? values = null;
             if (target != null && arguments != null)
@@ -89,7 +82,7 @@ sealed partial class Analyzer
                 values = new();
                 var offset = 0;
                 if (e is InvocationExpressionSyntax { Expression: MemberAccessExpressionSyntax access } &&
-                    model.GetSymbolInfo(e).Symbol is IMethodSymbol { ReducedFrom: not null } && target.Parameters.Length > 0)
+                    resolved.Reduced && target.Parameters.Length > 0)
                 {
                     values[target.Parameters[0].Name] = Value(access.Expression);
                     offset++;
@@ -103,9 +96,9 @@ sealed partial class Analyzer
             }
             if (target?.Symbol?.MethodKind == MethodKind.PropertySet && e.Parent is AssignmentExpressionSyntax assignment)
                 values = new() { ["value"] = Value(assignment.Right) };
-            var nameText = e is InvocationExpressionSyntax invocation ? invocation.Expression.ToString() : target!.Label;
-            yield return new("call", nameText, Line(e), target?.Id, Args: values, Binding: binding,
-                Result: target != null ? e.Span.End : null);
+            var nameText = e is InvocationExpressionSyntax invocation ? invocation.Expression.ToString() : target?.Label ?? e.ToString();
+            yield return new("call", nameText, Line(e), target?.Id, Args: values, Binding: resolved.Reason,
+                Result: target != null ? e.Span.End : null, Choices: resolved.Choices, Contract: resolved.Contract);
         }
     }
 
@@ -148,6 +141,22 @@ sealed partial class Analyzer
         foreach (var step in rest) yield return step;
     }
 
+    // A boolean wrapper must preserve definite assignment and null-state
+    // analysis. Restrict it to simple boolean reads and numeric comparisons.
+    static int? ConditionalDecision(SemanticModel model, ConditionalExpressionSyntax expr)
+    {
+        static bool Read(ExpressionSyntax e) => e is IdentifierNameSyntax or LiteralExpressionSyntax ||
+            e is MemberAccessExpressionSyntax access && Read(access.Expression);
+        bool Numeric(ExpressionSyntax e) => Read(e) && model.GetTypeInfo(e).Type?.SpecialType is
+            SpecialType.System_Byte or SpecialType.System_SByte or SpecialType.System_Int16 or SpecialType.System_UInt16 or
+            SpecialType.System_Int32 or SpecialType.System_UInt32 or SpecialType.System_Int64 or SpecialType.System_UInt64 or
+            SpecialType.System_Single or SpecialType.System_Double or SpecialType.System_Decimal;
+        var test = expr.Condition;
+        if (model.GetTypeInfo(test).Type?.SpecialType != SpecialType.System_Boolean) return null;
+        return Read(test) || test is BinaryExpressionSyntax b && Numeric(b.Left) && Numeric(b.Right)
+            ? expr.SpanStart : null;
+    }
+
     IEnumerable<Step> Describe(SemanticModel model, SyntaxNode n)
     {
         switch (n)
@@ -166,7 +175,7 @@ sealed partial class Analyzer
                 foreach (var step in Calls(model, test.Condition)) yield return step;
                 yield return new("branch", test.Condition.ToString(), Line(test),
                     Yes: Describe(model, test.Statement).ToArray(),
-                    No: test.Else == null ? [] : Describe(model, test.Else.Statement).ToArray(), Expr: Value(test.Condition));
+                    No: test.Else == null ? [] : Describe(model, test.Else.Statement).ToArray(), Expr: Value(test.Condition), Decision: test.SpanStart);
                 break;
             case SwitchExpressionSyntax choice:
                 foreach (var step in Switch(model, choice)) yield return step;
@@ -175,7 +184,8 @@ sealed partial class Analyzer
                 foreach (var step in Calls(model, ternary.Condition)) yield return step;
                 yield return new("branch", ternary.Condition.ToString(), Line(ternary),
                     Yes: Describe(model, ternary.WhenTrue).ToArray(),
-                    No: Describe(model, ternary.WhenFalse).ToArray(), Expr: Value(ternary.Condition));
+                    No: Describe(model, ternary.WhenFalse).ToArray(), Expr: Value(ternary.Condition),
+                    Decision: ConditionalDecision(model, ternary));
                 break;
             case ReturnStatementSyntax { Expression: not null } ret:
                 foreach (var step in Describe(model, ret.Expression)) yield return step;

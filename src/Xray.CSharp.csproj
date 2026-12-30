@@ -10,6 +10,7 @@
   <!-- Use the compiler shipped with the SDK. No analyzer or build tasks
        from a repository being inspected are loaded. -->
   <ItemGroup>
+    <EmbeddedResource Include="Runtime/Probe.cs.txt" LogicalName="Xray.Probe" WithCulture="false" />
     <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
     <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" />
   </ItemGroup>

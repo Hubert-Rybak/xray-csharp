@@ -5,14 +5,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
-sealed partial class Analyzer(CSharpCompilation compilation)
+sealed partial class Analyzer(Projects projects)
 {
     readonly Dictionary<string, Definition> definitions = new(StringComparer.Ordinal);
     readonly Dictionary<ISymbol, Definition> methods = new(SymbolEqualityComparer.Default);
     readonly HashSet<string> properties = new();
-    readonly Dictionary<string, List<Definition>> byName = new();
-    readonly Dictionary<ISymbol, Definition?> implementations = new(SymbolEqualityComparer.Default);
-    public readonly HashSet<string> Warnings = new();
+    public readonly HashSet<string> Warnings = projects.Warnings;
 
     static int Line(SyntaxNode node) => node.GetLocation().GetLineSpan().StartLinePosition.Line + 1;
     static string ShortName(ExpressionSyntax e) => e switch
@@ -46,24 +44,26 @@ sealed partial class Analyzer(CSharpCompilation compilation)
         definitions.Add(def.Id, def);
         if (def.Symbol is not { } symbol) return;
         methods[symbol.OriginalDefinition] = def;
-        if (!byName.TryGetValue(symbol.Name, out var overloads)) byName[symbol.Name] = overloads = [];
-        overloads.Add(def);
     }
 
     public void Discover(SyntaxTree tree)
     {
-        var model = compilation.GetSemanticModel(tree);
+        var model = projects.Model(tree);
         var root = tree.GetCompilationUnitRoot();
         foreach (var syntax in root.DescendantNodes())
         {
             switch (syntax)
             {
+                case TypeDeclarationSyntax type when model.GetDeclaredSymbol(type) is INamedTypeSymbol definedType:
+                    IndexType(definedType, projects.Owner(tree));
+                    break;
                 case BaseMethodDeclarationSyntax m when m is MethodDeclarationSyntax or ConstructorDeclarationSyntax:
                     if (m.Body == null && m.ExpressionBody == null) break;
                     AddMethod(model, m, m.Body ?? m.ExpressionBody?.Expression as SyntaxNode,
                         m.ParameterList, model.GetDeclaredSymbol(m));
                     break;
                 case PropertyDeclarationSyntax property when model.GetDeclaredSymbol(property) is IPropertySymbol prop:
+                    if (property.Initializer != null) RecordInitializer(model, property, property.Initializer.Value);
                     if (property.ExpressionBody != null && prop.GetMethod != null)
                         AddAccessor(model, property, property.ExpressionBody.Expression, prop.GetMethod, prop.Name);
                     if (property.AccessorList == null) break;
@@ -83,6 +83,15 @@ sealed partial class Analyzer(CSharpCompilation compilation)
                     "MapGet" or "MapPost" or "MapPut" or "MapDelete" or "MapPatch" or "MapHead":
                     AddEndpoint(model, call);
                     break;
+                case InvocationExpressionSyntax registration:
+                    DiscoverRegistration(model, registration);
+                    break;
+                case AssignmentExpressionSyntax assignment:
+                    RecordInjection(model, assignment);
+                    break;
+                case VariableDeclaratorSyntax { Initializer: { } initializer } variable when variable.Parent?.Parent is FieldDeclarationSyntax:
+                    RecordInitializer(model, variable, initializer.Value);
+                    break;
             }
         }
         if (root.Members.OfType<GlobalStatementSyntax>().Any())
@@ -96,6 +105,18 @@ sealed partial class Analyzer(CSharpCompilation compilation)
         var label = (method.MethodKind == MethodKind.PropertyGet ? "get " : "set ") + property;
         Register(new(method.GetDocumentationCommentId() ?? method.ToDisplayString(), "", label, method.ContainingType.Name,
             source, body, method.Parameters.Select(p => new Parameter(p.Name, p.Type.Name)).ToArray(), model, method));
+    }
+
+    static bool IsBackgroundJob(IMethodSymbol method)
+    {
+        if (method.IsStatic || method.Parameters.Length != 1 ||
+            method.Parameters[0].Type.Name != "CancellationToken") return false;
+        if (method.Name == "ExecuteAsync" && method.IsOverride)
+            return Hierarchy(method.ContainingType.BaseType).Any(t =>
+                t.ToDisplayString() == "Microsoft.Extensions.Hosting.BackgroundService");
+        var name = method.ExplicitInterfaceImplementations.FirstOrDefault()?.Name ?? method.Name;
+        return name == "StartAsync" && method.ContainingType.AllInterfaces.Any(t =>
+            t.ToDisplayString() == "Microsoft.Extensions.Hosting.IHostedService");
     }
 
     void AddMethod(SemanticModel model, SyntaxNode source, SyntaxNode? body, ParameterListSyntax list, IMethodSymbol? symbol)
@@ -123,6 +144,9 @@ sealed partial class Analyzer(CSharpCompilation compilation)
                     Warnings.Add($"{owner}.{symbol.Name}: showing only the first HTTP verb.");
             }
             else if (symbol.Name == "Main" && symbol.IsStatic) entry = "MAIN";
+            else if (IsBackgroundJob(symbol)) entry = "JOB";
+            else if (attrs.Any(a => Attr(a) is "Fact" or "Theory" or "Test" or "TestCase" or "TestMethod" or "DataTestMethod"))
+                entry = "TEST";
             else if (attrs.Any(a => Attr(a) is "RelayCommand" or "Command") ||
                      (symbol.Name == "Execute" && symbol.ContainingType.AllInterfaces.Any(i => i.Name == "ICommand")))
                 entry = "CMD";
@@ -131,6 +155,7 @@ sealed partial class Analyzer(CSharpCompilation compilation)
                 entry = "UI";
         }
         if (entry is "UI" or "CMD") label = Words(label);
+        if (entry is "TEST" or "JOB") label = owner + "." + label;
         var id = symbol.MethodKind == MethodKind.LocalFunction
             ? $"{symbol.ContainingSymbol.ToDisplayString()}::{symbol.ToDisplayString()}@{source.SyntaxTree.FilePath}"
             : symbol.GetDocumentationCommentId() ?? symbol.ToDisplayString();
@@ -174,7 +199,8 @@ sealed partial class Analyzer(CSharpCompilation compilation)
 
     public List<Node> Analyze()
     {
-        var items = definitions.Values.ToArray();
+        IndexRegistrations();
+        var items = definitions.Values.OrderBy(d => d.Entry == "TEST").ToArray();
         var result = new Node[items.Length];
         Parallel.For(0, items.Length, i =>
         {
@@ -183,10 +209,11 @@ sealed partial class Analyzer(CSharpCompilation compilation)
             Step[] steps;
             if (def.Owner == "Minimal API" && def.Body is ExpressionSyntax handler && handler is not LambdaExpressionSyntax)
             {
-                var (target, binding) = Resolve(def.Model, handler);
+                var resolution = Resolve(def.Model, handler);
+                var target = resolution.Target;
                 if (target != null) parameters = target.Parameters;
                 else lock (Warnings) Warnings.Add($"Unresolved handler for {def.Label}");
-                steps = [new("call", handler.ToString(), Line(handler), target?.Id, Binding: binding)];
+                steps = [new("call", handler.ToString(), Line(handler), target?.Id, Binding: resolution.Reason, Choices: resolution.Choices, Contract: resolution.Contract)];
             }
             else
             {
@@ -197,7 +224,9 @@ sealed partial class Analyzer(CSharpCompilation compilation)
                 }
                 else steps = Describe(def.Model, body).ToArray();
             }
-            var targets = Flatten(steps).Select(s => s.Target).OfType<string>().Distinct().ToArray();
+            var allSteps = Flatten(steps).ToArray();
+            var targets = allSteps.SelectMany(s => s.Choices?.Select(c => c.Target) ??
+                (s.Target is null ? [] : new[] { s.Target })).Distinct().ToArray();
             var source = def.Source;
             var code = source.ToString();
             if (source is CompilationUnitSyntax unit)
@@ -209,14 +238,38 @@ sealed partial class Analyzer(CSharpCompilation compilation)
                 : source.DescendantTokens();
             // Token boundaries matter ("a + +b" vs "a++ + b"). Trivia and line shifts do not.
             var normalized = string.Join('\0', tokens.Select(t => t.Text));
+            // Registration-only changes affect callers too. Exclude source
+            // locations, comments and measured counts from semantic identity.
+            var links = allSteps.Select(s => s.Choices == null ? s.Target : DispatchIdentity(s));
             var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-                def.Label + "\0" + normalized + "\0" + string.Join('\0', Flatten(steps).Select(s => s.Target)))));
+                def.Label + "\0" + normalized + "\0" + string.Join('\0', links))));
             var first = source is CompilationUnitSyntax cu ? (SyntaxNode)cu.Members.OfType<GlobalStatementSyntax>().First() : source;
             result[i] = new(def.Id, fingerprint, def.Entry, def.Label, def.Owner, source.SyntaxTree.FilePath,
-                Line(first), code, parameters, steps, targets, def.Entry == "" ? null : def.Symbol?.Name);
+                Line(first), code, parameters, steps, targets, def.Entry == "" ? null : def.Symbol?.Name, projects.Owner(source.SyntaxTree));
         });
         return result.ToList();
     }
+
+    static string DispatchIdentity(Step step) => System.Text.Json.JsonSerializer.Serialize(new
+    {
+        step.Contract,
+        Candidates = step.Choices!.Select(c => new
+        {
+            c.Target,
+            c.Binding,
+            Registrations = c.Registrations?.Select(r => new
+            {
+                r.Service,
+                r.Implementation,
+                r.Lifetime,
+                r.Key,
+                r.Conditional,
+                r.Guard,
+                r.OpenGeneric,
+                r.Order
+            })
+        })
+    });
 
     static IEnumerable<Step> Flatten(IEnumerable<Step> steps)
     {
