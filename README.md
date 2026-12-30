@@ -1,94 +1,98 @@
+<div align="center">
+
 # Xray for C#
 
-[![View C# provider test runs](https://img.shields.io/badge/CI-test%20runs-1f6feb.svg?logo=githubactions&logoColor=white)](https://github.com/Hubert-Rybak/xray-csharp/actions/workflows/test.yml)
-[![.NET 10](https://img.shields.io/badge/.NET-10-512bd4)](https://dotnet.microsoft.com/download/dotnet/10.0)
-[![Snapshot v1](https://img.shields.io/badge/snapshot-v1-285add)](https://github.com/Hubert-Rybak/xray-core/blob/master/PROTOCOL.md)
+**Follow C# calls across projects, interfaces, and injected services.**
 
-**Trace a C# feature from its entry point to the code that runs.** This provider builds a [map for Xray Core](https://github.com/Hubert-Rybak/xray-core) from Roslyn symbols, project references and dependency injection registrations. A normal scan reads source without restoring, building or running your application. For trusted test builds, optional probes show actual calls, callbacks and decision counts.
+[![View C# provider test runs][tests-badge]][tests] [![.NET 10][dotnet-badge]][dotnet] [![Snapshot v1][snapshot-badge]][snapshot]
 
-[Quick start](#quick-start) · [Runtime guide](docs/runtime.md) · [Analysis coverage](docs/analysis.md) · [GitHub Actions](https://github.com/Hubert-Rybak/xray-core/blob/master/docs/ci.md) · [Contributing](CONTRIBUTING.md)
+[Quick start](#quick-start) · [Runtime](docs/runtime.md) · [Release notes](CHANGELOG.md)
 
-![Xray following POST /api/orders through CheckoutService to two discount rules, a card payment, storage and a receipt callback](docs/checkout-runtime.png)
+</div>
 
-Three checkout requests reached the same service. Two reached payment. One wrote an order and called the receipt handler through a delegate. Select an individual run to see where it stopped.
+Xray for C# is the Roslyn provider for [Xray Core](https://github.com/Hubert-Rybak/xray-core). It maps a .NET application from source without restoring, building, or running it. Add observations from a trusted test build to see which implementations ran, which branches they took, and where a callback led.
+
+![Three calls to the checkout service, two card authorizations, one save, and one receipt callback in the Xray runtime view](docs/checkout-runtime.png)
+
+*Three orders enter the same controller. Two reach payment. Only one reaches `Receipts.Record`, a delegate call visible in the test run.*
 
 ## Quick start
 
-### Create a snapshot
+### Scan a solution
 
-Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). The provider uses the compiler assemblies bundled with the SDK. The commands below use Bash on Linux.
+Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). The provider uses the Roslyn assemblies included with the SDK. Run these commands in Bash on Linux.
 
 ```bash
 git clone https://github.com/Hubert-Rybak/xray-csharp.git
 cd xray-csharp
 ./build.sh
-build/providers/xray-provider-csharp tests/App demo.json Demo
+build/providers/xray-provider-csharp examples/Checkout demo.json Checkout
 ```
 
-Open `demo.json` to inspect the result. The arguments are the source directory, the output file and an optional display name. Replace `tests/App` with a project or solution directory. A project file is optional.
+The [Checkout sample](examples/Checkout) produces a [snapshot](https://github.com/Hubert-Rybak/xray-core/blob/master/PROTOCOL.md) with **4 projects, 11 symbols, and 2 entry points**. Replace `examples/Checkout` with the directory containing your projects. The final argument is an optional display name.
 
-### Open an interactive report
+### Explore the map
 
-From the `xray-csharp` checkout, install the [core build prerequisites](https://github.com/Hubert-Rybak/xray-core#quick-start) and run the following.
+Install the [Core build prerequisites](https://github.com/Hubert-Rybak/xray-core#quick-start). From `xray-csharp`, build the viewer and render the snapshot.
 
 ```bash
 git clone https://github.com/Hubert-Rybak/xray-core.git ../xray-core
-../xray-core/build.sh --with-provider .
+../xray-core/build.sh
 ../xray-core/build/xray render demo.json demo.html
-../xray-core/build/xray map --provider csharp tests/App map.html
 ```
 
-Open `map.html` and select **GET /api/v1/orders/{id}**. Follow the call into **Service.Find**, then **Rules.Accept**. The provider marks the interface binding as a possible implementation.
+Open `demo.html` and follow `POST /api/orders` into [`CheckoutService.PlaceAsync`](examples/Checkout/Application/CheckoutService.cs). The service requests `IPayment` with the key `card`. In **Overview → Registrations**, find the [registration](examples/Checkout/Infrastructure/Adapters.cs) that selects `CardPayment`. The bank adapter uses the same interface with a different key.
 
-### Follow a layered application
+### Compare three test cases
 
-The [checkout example](examples/Checkout) has a host, application layer, contracts and infrastructure. This command builds and runs the example in a temporary directory. It uses the SDK and the ASP.NET Core shared framework.
+The sample below runs a separate, instrumented build of the checkout host. It exercises the real Microsoft DI container and creates a source-only baseline for comparison. Use instrumentation only on trusted code.
 
 ```bash
 ./examples/trace-checkout.sh
-../xray-core/build/xray render reports/checkout.json reports/checkout.html reports/checkout-base.json
+../xray-core/build/xray render reports/checkout.json reports/checkout.html \
+  reports/checkout-base.json
 ```
 
-Open `reports/checkout.html` and try these questions.
+Open `reports/checkout.html` and select **Runtime → POST /api/orders**. Switch between cases using **All runs**.
 
-| Question | Where to look |
+| Case | What the test reached |
 | --- | --- |
-| How can the application call an adapter without referencing its project? | **Overview → Projects** shows references, source links and observed calls separately. Select **Infrastructure** next to **Application**. |
-| Which implementation handled payment? | **Overview → Registrations** lists the card and bank keys. In **Code map**, inspect the authorization call and its registration site. |
-| Why was no receipt created? | In **Runtime**, select `declined` or `empty` and compare the tree with `approved`. Select **CheckoutService.PlaceAsync** to inspect the decisions. |
-| What changed in the example PR? | **Changes** shows the payment lifetime change at the unchanged consumer. Select **Receipts.Record** for the changed condition and the observed caller. |
+| `empty` | The first guard rejected the order before either discount rule ran. |
+| `declined` | Both rules ran. Card authorization failed before the service could save the order. |
+| `approved` | Authorization succeeded, the store saved the order, and a delegate created the receipt. |
 
-The [runtime guide](docs/runtime.md) includes a working xUnit example, instrumentation commands for your own tests, trace privacy and coverage limits.
+In **Changes**, select `CheckoutService.PlaceAsync`. The method body is identical in both revisions. The [registration diff](CHANGELOG.md#an-unchanged-method-with-a-new-binding) shows why Xray flags it for review.
 
-### Compare revisions
+## What the provider can resolve
+
+- **Entry points** include ASP.NET Core controllers, Minimal APIs, startup code, hosted workers, desktop actions, and common test methods.
+- **Calls and decisions** include overloads, extension methods, constructors, accessors, guards, returns, and simple switch expressions.
+- **Service bindings** include interface and virtual dispatch, keyed services, injected collections, open generics, and common Microsoft DI registration patterns.
+
+A static binding is a possible target. Factories, generated code, and runtime configuration can change the result. Test counts describe only the selected runs. See [analysis coverage](docs/analysis.md) and [instrumenting xUnit or a console app](docs/runtime.md).
+
+## Use with Xray Core
+
+Install the provider in an existing Core build to generate reports directly from source. Replace `./app` with the current checkout and `./base` with its merge base.
 
 ```bash
-../xray-core/build/xray map --provider csharp /path/to/head diff.html /path/to/base
+./build.sh ../xray-core/build/providers
+../xray-core/build/xray map --provider csharp ./app map.html
+../xray-core/build/xray map --provider csharp ./app diff.html ./base
 ```
 
-The current directory tree comes first. For a working example with two generated snapshots, run `../xray-core/examples/demo.sh` and open `../xray-core/reports/storefront.html`.
+Keep the launcher and its `csharp/` directory together. The provider needs the .NET 10 runtime. See the [GitHub Actions guide](https://github.com/Hubert-Rybak/xray-core/blob/master/docs/ci.md) for a source-only PR workflow.
 
-## What gets mapped?
-
-| C# construct | What appears in Xray |
-| --- | --- |
-| ASP.NET controller actions, minimal APIs and simple route groups | HTTP verbs, routes, parameters and handlers |
-| Startup code, hosted workers, event handlers and commands | Entry points grouped by functionality |
-| Methods, constructors, local functions and custom accessors | Symbols, source locations and internal calls |
-| Conditions, returns, throws and simple switch expressions | Decisions, exits and structured expressions for scenarios |
-| SDK projects and literal project references | Project boundaries and cross-project call relationships |
-| Interfaces, virtual members, injected collections and keyed services | Candidate implementations, registration lifetimes, keys, conditions and declaring methods |
-| Common test attributes | Test entry points and, when traced, their observed calls |
-| Opt-in test observations | Entry-specific links, branch outcomes and calls missing from the source graph |
-
-Source analysis approximates build settings and container configuration. A candidate is a possible binding. A recorded count describes only the selected runs. See [coverage and limitations](docs/analysis.md) before relying on impact results.
-
-## Provider contract
-
-The provider ID is `csharp`. Its executable implements the same [snapshot v1 protocol](https://github.com/Hubert-Rybak/xray-core/blob/master/PROTOCOL.md) as other Xray providers. To add it to an existing installation, run `./build.sh /path/to/xray/build/providers` and keep the launcher with its `csharp/` payload. Runtime use needs .NET 10.
-
-Snapshots and HTML reports contain source excerpts and file paths. Limit access to the same audience as the code. Files ignored by Git can still be scanned.
+> [!IMPORTANT]
+> Scans can include files ignored by Git. Snapshots and reports contain source excerpts and file paths. Share them only with people who have access to the code.
 
 ## Contributing
 
-See the [contributor guide](CONTRIBUTING.md) to run tests or add a new C# construct. For a missing edge or incorrect route, [open an issue](https://github.com/Hubert-Rybak/xray-csharp/issues) with a small, sanitized example and the relationship you expected.
+If Xray misses a route or resolves the wrong implementation, [open an issue](https://github.com/Hubert-Rybak/xray-csharp/issues) with a small, sanitized example and the call you expected. The [contributor guide](CONTRIBUTING.md) explains how to add a C# construct and run the test suite.
+
+[tests-badge]: https://img.shields.io/badge/CI-test%20runs-1f6feb.svg?logo=githubactions&logoColor=white
+[tests]: https://github.com/Hubert-Rybak/xray-csharp/actions/workflows/test.yml
+[dotnet-badge]: https://img.shields.io/badge/.NET-10-512bd4
+[dotnet]: https://dotnet.microsoft.com/download/dotnet/10.0
+[snapshot-badge]: https://img.shields.io/badge/snapshot-v1-285add
+[snapshot]: https://github.com/Hubert-Rybak/xray-core/blob/master/PROTOCOL.md
