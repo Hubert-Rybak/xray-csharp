@@ -2,6 +2,8 @@ bin/
 obj/
 out/
 /build/
+/dist/
+/xray.html
 
 # Local output from documented examples
 /demo.json

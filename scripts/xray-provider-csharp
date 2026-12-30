@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 dir=$(cd -- "$(dirname -- "$0")" && pwd)
+if [[ -x "$dir/csharp/xray-csharp" ]]; then
+  exec "$dir/csharp/xray-csharp" "$@"
+fi
 exec dotnet "$dir/csharp/xray-csharp.dll" "$@"

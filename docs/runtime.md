@@ -9,7 +9,7 @@ Xray instruments a **separate build** of the application. The probes count calls
 
 ## See the checkout example
 
-Build both tools as described in the [quick start](../README.md#quick-start). Run these commands in the provider checkout.
+Follow [Build from source](../README.md#build-from-source) for the two checkouts used below. Run these commands in the provider checkout.
 
 ```bash
 ./build.sh

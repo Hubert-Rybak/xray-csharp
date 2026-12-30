@@ -21,6 +21,8 @@ python3 tests/test_vstest.py
 
 The source-only tests check routing, overloads, project boundaries, DI registrations, virtual and generic dispatch, stable fingerprints and malformed syntax. Runtime tests build and run the trusted checkout and concurrent ASP.NET fixtures in temporary directories. The VSTest check also restores the xUnit example packages from NuGet and verifies that repeated checkpoints produce one trace per process.
 
+On Linux x86-64, build and test the self-contained provider with `./scripts/package.sh && python3 tests/test_package.py`. Packaging restores the .NET runtime pack. The test scans Checkout without `dotnet` on PATH and compares the full result with the SDK build. The [Core installer](https://github.com/Hubert-Rybak/xray-core/blob/master/docs/install.md) consumes the archive and checksum in `dist/`.
+
 ## Add a C# construct
 
 1. Add a minimal example in [tests/App](tests/App). The fixtures are source-only and can use unresolved framework types.

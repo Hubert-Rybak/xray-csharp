@@ -176,6 +176,14 @@ sealed class Projects
 
     static IEnumerable<MetadataReference> StandardReferences()
     {
+        var bundled = Path.Combine(AppContext.BaseDirectory, "framework-refs");
+        if (Directory.Exists(bundled))
+        {
+            foreach (var path in Directory.EnumerateFiles(bundled, "*.dll").Order(StringComparer.Ordinal))
+                yield return MetadataReference.CreateFromFile(path);
+            yield break;
+        }
+
         var runtime = new DirectoryInfo(Path.GetDirectoryName(typeof(object).Assembly.Location)!);
         // SDK reference assemblies are smaller than runtime implementations
         // and expose the compiler surface. Also support runtime-only installs.

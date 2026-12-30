@@ -20,6 +20,32 @@ Xray for C# is the Roslyn provider for [Xray Core](https://github.com/Hubert-Ryb
 
 ## Quick start
 
+Install **Xray Core and the C# provider together** on Linux x86-64, including Ubuntu on WSL2. Use [GitHub CLI](https://cli.github.com/) signed in with read access to both private repositories (`gh auth login`).
+
+```bash
+gh api repos/Hubert-Rybak/xray-core/contents/install.sh -H Accept:application/vnd.github.raw | bash
+```
+
+Run this in the directory containing your solution or projects.
+
+```bash
+xray map
+```
+
+Open `xray.html` in your browser. Select an entry point in **Overview** and follow a call in **Code map**. The report works offline. The installer uses `~/.local/bin` and prints a PATH command if needed. The provider includes Roslyn and .NET 10 for scanning.
+
+### Install as a .NET tool
+
+Prefer to manage Xray with the .NET 10 SDK? Use this **instead** of the direct install.
+
+```bash
+gh api repos/Hubert-Rybak/xray-core/contents/install.sh -H Accept:application/vnd.github.raw | bash -s -- --dotnet
+```
+
+This registers `xray` as a global tool. Rerun the same command to update it. See [installation options](https://github.com/Hubert-Rybak/xray-core/blob/master/docs/install.md) for a local NuGet feed, offline installs and removal.
+
+## Build from source
+
 ### Scan a solution
 
 Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). The provider uses the Roslyn assemblies included with the SDK. Run these commands in Bash on Linux.
@@ -35,7 +61,7 @@ The [Checkout sample](examples/Checkout) produces a [snapshot](https://github.co
 
 ### Explore the map
 
-Install the [Core build prerequisites](https://github.com/Hubert-Rybak/xray-core#quick-start). From `xray-csharp`, build the viewer and render the snapshot.
+Install the [Core build prerequisites](https://github.com/Hubert-Rybak/xray-core#build-from-source). From `xray-csharp`, build the viewer and render the snapshot.
 
 ```bash
 git clone https://github.com/Hubert-Rybak/xray-core.git ../xray-core

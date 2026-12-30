@@ -14,4 +14,20 @@
     <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
     <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" />
   </ItemGroup>
+  <!-- A self-contained runtime can execute Roslyn but does not include the
+       reference assemblies used to bind application and ASP.NET Core code. -->
+  <Target Name="BundleFrameworkReferences" AfterTargets="Publish" Condition="'$(SelfContained)' == 'true'">
+    <ItemGroup>
+      <_Pack Include="@(KnownFrameworkReference)"
+             Condition="'%(KnownFrameworkReference.TargetFramework)' == '$(TargetFramework)' and
+                        ('%(KnownFrameworkReference.Identity)' == 'Microsoft.NETCore.App' or
+                         '%(KnownFrameworkReference.Identity)' == 'Microsoft.AspNetCore.App')" />
+      <_Assembly Include="$(NetCoreTargetingPackRoot)/%(_Pack.TargetingPackName)/%(_Pack.TargetingPackVersion)/ref/$(TargetFramework)/*.dll"
+                 Condition="'%(_Pack.Identity)' == 'Microsoft.NETCore.App'" />
+      <_Assembly Include="$(NetCoreTargetingPackRoot)/%(_Pack.TargetingPackName)/%(_Pack.TargetingPackVersion)/ref/$(TargetFramework)/Microsoft.*.dll"
+                 Condition="'%(_Pack.Identity)' == 'Microsoft.AspNetCore.App'" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_Assembly)" DestinationFolder="$(PublishDir)framework-refs" />
+    <Copy SourceFiles="$(NetCoreRoot)LICENSE.txt;$(NetCoreRoot)ThirdPartyNotices.txt" DestinationFolder="$(PublishDir)" />
+  </Target>
 </Project>

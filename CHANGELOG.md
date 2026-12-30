@@ -6,6 +6,7 @@ Review a service operation from its public name to a stored procedure. Xray now 
 
 ### Highlights
 
+- **Install from the command line.** The [quick start](README.md#quick-start) installs Core and the C# provider together, directly or as a .NET global tool. The Linux x64 package includes Roslyn, .NET 10 and the reference assemblies for ASP.NET Core.
 - **Service operations.** CoreWCF and WCF contracts retain operation aliases, addresses, actions, and inherited bindings. Multiple endpoints can share one implementation and one probe.
 - **Grouped routes.** Minimal API paths include nested groups, fluent version metadata, and resolvable local or interpolated prefixes. Changing a prefix moves the affected routes in the diff.
 - **Callbacks and factories.** Follow invoked lambdas, anonymous methods, and method groups. Inspect constructor arguments passed through a locator, or explore a factory choice with a JSON input.
@@ -35,4 +36,4 @@ The provider still emits [snapshot v1](https://github.com/Hubert-Rybak/xray-core
 
 Instrumentation is opt-in and runs in a separate, trusted build. Recreate the plan when source or build settings change. Probes record counts and optional case labels. They omit argument and return values. Reports still include source excerpts.
 
-[Build from source](README.md#quick-start) · [Runtime guide](docs/runtime.md) · [Analysis limits](docs/analysis.md) · [Core release notes](https://github.com/Hubert-Rybak/xray-core/blob/master/CHANGELOG.md)
+[Build from source](README.md#build-from-source) · [Runtime guide](docs/runtime.md) · [Analysis limits](docs/analysis.md) · [Core release notes](https://github.com/Hubert-Rybak/xray-core/blob/master/CHANGELOG.md)
