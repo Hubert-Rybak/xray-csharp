@@ -1,6 +1,6 @@
 # Xray for C#
 
-[![C# provider tests](https://github.com/Hubert-Rybak/xray-csharp/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/Hubert-Rybak/xray-csharp/actions/workflows/test.yml)
+[![View C# provider test runs](https://img.shields.io/badge/CI-test%20runs-1f6feb.svg?logo=githubactions&logoColor=white)](https://github.com/Hubert-Rybak/xray-csharp/actions/workflows/test.yml)
 [![.NET 10](https://img.shields.io/badge/.NET-10-512bd4)](https://dotnet.microsoft.com/download/dotnet/10.0)
 [![Snapshot v1](https://img.shields.io/badge/snapshot-v1-285add)](https://github.com/Hubert-Rybak/xray-core/blob/master/PROTOCOL.md)
 
