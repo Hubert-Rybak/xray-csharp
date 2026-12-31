@@ -8,7 +8,7 @@
 
 [![View C# provider test runs][tests-badge]][tests] [![.NET 10][dotnet-badge]][dotnet] [![Snapshot v1][snapshot-badge]][snapshot]
 
-[Quick start](#quick-start) · [Analysis coverage](docs/analysis.md) · [Runtime](docs/runtime.md) · [Release notes](CHANGELOG.md)
+[Quick start](#quick-start) · [Analysis coverage](docs/analysis.md) · [Runtime](docs/runtime.md) · [Release notes](CHANGELOG.md) · [MIT License](LICENSE)
 
 </div>
 
@@ -115,6 +115,10 @@ Keep the launcher and its `csharp/` directory together. The provider needs the .
 ## Contributing
 
 If Xray misses a route or resolves the wrong implementation, [open an issue](https://github.com/Hubert-Rybak/xray-csharp/issues) with a small, sanitized example and the call you expected. The [contributor guide](CONTRIBUTING.md) explains how to add a C# construct and run the test suite.
+
+## License
+
+The C# provider is available under the [MIT License](LICENSE). The self-contained package also includes the license and third-party notices for the bundled .NET runtime.
 
 [tests-badge]: https://img.shields.io/badge/CI-test%20runs-1f6feb.svg?logo=githubactions&logoColor=white
 [tests]: https://github.com/Hubert-Rybak/xray-csharp/actions/workflows/test.yml

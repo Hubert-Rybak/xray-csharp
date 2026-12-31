@@ -6,10 +6,12 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AssemblyName>xray-csharp</AssemblyName>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>
   <!-- Use the compiler shipped with the SDK. No analyzer or build tasks
        from a repository being inspected are loaded. -->
   <ItemGroup>
+    <None Include="../LICENSE" Link="Xray.CSharp.LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="Runtime/Probe.cs.txt" LogicalName="Xray.Probe" WithCulture="false" />
     <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
     <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildSDKsPath)/../Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" />

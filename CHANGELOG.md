@@ -1,5 +1,9 @@
 # Xray for C# release notes
 
+## [0.1.1](https://www.nuget.org/packages/HubertRybak.Xray/0.1.1) · 2026-12-31
+
+The provider is now available under the [MIT License](LICENSE). The SDK build and the self-contained Linux package both include `Xray.CSharp.LICENSE.txt`. The .NET runtime keeps its own notices.
+
 ## [0.1.0](https://www.nuget.org/packages/HubertRybak.Xray/0.1.0) · 2026-12-31
 
 Review a service operation from its public name to a stored procedure. Xray now follows invoked callbacks through shared wrappers, shows which factory branches construct each implementation, and includes SQL changes in the same report.

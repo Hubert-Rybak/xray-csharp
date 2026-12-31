@@ -23,6 +23,9 @@ with TemporaryDirectory(prefix='Xray package ') as directory:
         return json.loads(snapshot.read_text())
 
     subprocess.run([root / 'build.sh', work / 'sdk'], check=True)
+    for folder in ('sdk', 'providers'):
+        assert (work / folder / 'csharp/Xray.CSharp.LICENSE.txt').read_bytes() == (root / 'LICENSE').read_bytes()
+    assert (work / 'providers/csharp/LICENSE.txt').is_file()  # Bundled runtime
     expected = scan('sdk')
     # Only the two programs used by the launcher are visible to the package.
     commands = work / 'bin'
