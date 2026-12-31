@@ -20,10 +20,10 @@ Xray for C# is the Roslyn provider for [Xray Core](https://github.com/Hubert-Ryb
 
 ## Quick start
 
-Install **Xray Core and the C# provider together** on Linux x86-64, including Ubuntu on WSL2. Use [GitHub CLI](https://cli.github.com/) signed in with read access to both private repositories (`gh auth login`).
+Install **Xray Core and the C# provider** together from [NuGet](https://www.nuget.org/packages/HubertRybak.Xray). Use the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) on Linux x86-64 with Bash and glibc, including Ubuntu on WSL2.
 
 ```bash
-gh api repos/Hubert-Rybak/xray-core/contents/install.sh -H Accept:application/vnd.github.raw | bash
+dotnet tool install -g HubertRybak.Xray
 ```
 
 Run this in the directory containing your solution or projects.
@@ -32,17 +32,9 @@ Run this in the directory containing your solution or projects.
 xray map
 ```
 
-Open `xray.html` in your browser. Select an entry point in **Overview** and follow a call in **Code map**. The report works offline. The installer uses `~/.local/bin` and prints a PATH command if needed. The provider includes Roslyn and .NET 10 for scanning.
+Open `xray.html` in your browser. Select an entry point in **Overview** and follow a call in **Code map**. The report works offline. To refresh it, run `xray map . xray.html`.
 
-### Install as a .NET tool
-
-Prefer to manage Xray with the .NET 10 SDK? Use this **instead** of the direct install.
-
-```bash
-gh api repos/Hubert-Rybak/xray-core/contents/install.sh -H Accept:application/vnd.github.raw | bash -s -- --dotnet
-```
-
-This registers `xray` as a global tool. Rerun the same command to update it. See [installation options](https://github.com/Hubert-Rybak/xray-core/blob/master/docs/install.md) for a local NuGet feed, offline installs and removal.
+If your shell cannot find `xray`, add `$HOME/.dotnet/tools` to `PATH`. See the [installation guide](https://github.com/Hubert-Rybak/xray-core/blob/master/docs/install.md) for updates, offline installs and direct downloads without the SDK.
 
 ## Build from source
 
